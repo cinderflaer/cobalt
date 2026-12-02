@@ -47,7 +47,7 @@ func isClassicScriptType(t string) bool {
 func discoverScripts(doc *dom.Document) []*scriptEntry {
 	var out []*scriptEntry
 	inline := 0
-	for _, id := range doc.QuerySelectorAll(dom.NoNode, "script") {
+	for _, id := range doc.GetElementsByTag(dom.TagScript) {
 		if doc.HasAttribute(id, "nomodule") {
 			continue
 		}

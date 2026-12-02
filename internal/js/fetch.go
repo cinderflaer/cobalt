@@ -142,11 +142,11 @@ func (r *pageRuntime) jsFetch(call goja.FunctionCall) goja.Value {
 		}
 	}
 	switch method {
-	case "GET", "HEAD", "POST":
+	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS":
 	default:
 		return r.rejectedPromise(fmt.Errorf("fetch: method %q not permitted", method))
 	}
-	if len(body) > 0 && method != "POST" {
+	if len(body) > 0 && (method == "GET" || method == "HEAD") {
 		return r.rejectedPromise(errors.New("fetch: body not allowed for " + method))
 	}
 
@@ -264,6 +264,9 @@ func drainPendingFetches(r *pageRuntime) bool {
 
 func statusText(resp *types.FetchResponse) string {
 	s := strings.TrimSpace(resp.Status)
+	if s == "" {
+		return http.StatusText(resp.StatusCode)
+	}
 	if i := strings.IndexByte(s, ' '); i >= 0 && strings.HasPrefix(s, fmt.Sprint(resp.StatusCode)) {
 		return strings.TrimSpace(s[i+1:])
 	}
@@ -295,13 +298,18 @@ func (r *pageRuntime) buildFetchResponseObj(resp *types.FetchResponse, reqURL st
 	_ = obj.Set("statusText", statusText(resp))
 	_ = obj.Set("url", finalURL)
 
+	lowerHdr := make(map[string][]string, len(hdr))
 	keys := make([]string, 0, len(hdr))
-	for k := range hdr {
-		keys = append(keys, strings.ToLower(k))
+	for k, vals := range hdr {
+		lk := strings.ToLower(k)
+		if _, exists := lowerHdr[lk]; !exists {
+			keys = append(keys, lk)
+		}
+		lowerHdr[lk] = append(lowerHdr[lk], vals...)
 	}
 	sortStrings(keys)
 	joined := func(k string) (string, bool) {
-		vals := hdr.Values(k)
+		vals := lowerHdr[strings.ToLower(k)]
 		if len(vals) == 0 {
 			return "", false
 		}
