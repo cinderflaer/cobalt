@@ -102,6 +102,14 @@ func TestFrameMountsCoreModulesAndBuiltins(t *testing.T) {
 	if err := f.ModManager.SetEnabled("cobalt-reader", true); err != nil {
 		t.Fatalf("expected cobalt-reader to be toggleable: %v", err)
 	}
+
+	ytNative, ok := byID["youtube-native"]
+	if !ok || !ytNative.Enabled || f.ModManager.IsCore("youtube-native") {
+		t.Fatalf("expected toggleable enabled youtube-native mod, got %+v", ytNative)
+	}
+	if err := f.ModManager.SetEnabled("youtube-native", false); err != nil {
+		t.Fatalf("expected youtube-native to be toggleable: %v", err)
+	}
 }
 
 func TestFrameLoadPageEndToEndAndCaching(t *testing.T) {

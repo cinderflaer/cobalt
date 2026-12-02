@@ -1,0 +1,12 @@
+{
+  "id": "youtube-native",
+  "name": "YouTube Native Renderer",
+  "version": "1.0.0",
+  "author": "Cobalt",
+  "description": "Renders YouTube home, search, and watch pages directly from embedded ytInitialData into clean, fast, ad-free semantic HTML5.",
+  "enabled_by_default": true,
+  "core": false,
+  "permissions": ["engine.dom", "engine.css", "dom", "css"],
+  "matches": ["*://www.youtube.com/*", "*://youtube.com/*", "*://m.youtube.com/*"],
+  "script": "mod.js"
+}

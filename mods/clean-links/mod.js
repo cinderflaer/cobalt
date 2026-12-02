@@ -9,7 +9,6 @@ var MAX_URL_LEN = 8192;
 // Strictly RE2-compatible (no lookahead/backref), strictly O(n) flat regexes.
 var CTRL_OR_SPACE_RE = /[\x00-\x20\x7f]/;
 var BAD_AUTH_RE = /[\\<>"'`]/;
-var TAG_SCAN_RE = /<(?:!--|script[\s>]|style[\s>]|a\s)/gi;
 var ATTR_RE = /([^\s=\/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
 
 var TRACKING_PARAMS = {
@@ -364,6 +363,22 @@ function unwrapOnce(parsed) {
   var host = parsed.host;
   var path = parsed.path;
   var pathLow = path.toLowerCase();
+
+  // Fast O(1) bailout: if query cannot carry an http(s) URL (or Bing a1 base64)
+  // and path is not a path-embedded relay, skip all relay host/path checks.
+  var queryCanRelay = parsed.hasQuery &&
+    (parsed.query.toLowerCase().indexOf("http") !== -1 ||
+     (host.indexOf("bing.") !== -1 && pathLow.indexOf("/ck/a") === 0));
+  if (!queryCanRelay) {
+    if (pathLow.indexOf("/amp/") === -1 &&
+        pathLow.indexOf("/c/") === -1 &&
+        pathLow.indexOf("/v/") === -1 &&
+        pathLow.indexOf("/ru=") === -1 &&
+        pathLow.indexOf("/v3/__") === -1 &&
+        pathLow.indexOf("/l0/") === -1) {
+      return null;
+    }
+  }
 
   // Fast O(1) direct single-param relay hosts.
   if (parsed.hasQuery && DIRECT_HOST_PARAM.hasOwnProperty(host)) {
@@ -777,7 +792,12 @@ function indexOfTagClose(html, fromIdx, tagNameLower) {
   return html.length;
 }
 
-// Fast O(n) RE2-backed scanner for <a ... href="..."> tags.
+function isSpaceChar(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+// Fast O(n) indexOf-only scanner for <a ... href="..."> tags
+// (avoids goja RegExp UTF-16->UTF-8 conversion overhead on large HTML documents).
 function cleanHTMLAnchorHrefs(html, pageURL) {
   if (!html || html.indexOf("<") === -1) {
     return { html: html, linksCleaned: 0, relaysUnwrapped: 0, paramsRemoved: 0 };
@@ -790,81 +810,115 @@ function cleanHTMLAnchorHrefs(html, pageURL) {
   var relaysUnwrapped = 0;
   var paramsRemoved = 0;
   var cache = {};
+  var i = 0;
 
-  TAG_SCAN_RE.lastIndex = 0;
-  var tm;
-  while ((tm = TAG_SCAN_RE.exec(html)) !== null) {
-    var lt = tm.index;
-    var c1 = html.charAt(lt + 1);
+  while (i < len) {
+    var lt = html.indexOf("<", i);
+    if (lt === -1) break;
+    var c1 = lt + 1 < len ? html.charAt(lt + 1) : "";
 
     // Skip HTML comments.
-    if (c1 === "!") {
+    if (c1 === "!" && lt + 3 < len && html.charAt(lt + 2) === "-" && html.charAt(lt + 3) === "-") {
       var endCmt = html.indexOf("-->", lt + 4);
-      TAG_SCAN_RE.lastIndex = endCmt === -1 ? len : endCmt + 3;
+      i = endCmt === -1 ? len : endCmt + 3;
       continue;
     }
 
     // Skip <script> and <style> blocks verbatim.
     if (c1 === "s" || c1 === "S") {
-      var c2 = html.charAt(lt + 2).toLowerCase();
-      TAG_SCAN_RE.lastIndex = indexOfTagClose(html, TAG_SCAN_RE.lastIndex, c2 === "c" ? "script" : "style");
+      if (lt + 7 < len && html.substring(lt + 1, lt + 7).toLowerCase() === "script") {
+        var afterSc = html.charAt(lt + 7);
+        if (isSpaceChar(afterSc) || afterSc === ">") {
+          i = indexOfTagClose(html, lt + 7, "script");
+          continue;
+        }
+      }
+      if (lt + 6 < len && html.substring(lt + 1, lt + 6).toLowerCase() === "style") {
+        var afterSt = html.charAt(lt + 6);
+        if (isSpaceChar(afterSt) || afterSt === ">") {
+          i = indexOfTagClose(html, lt + 6, "style");
+          continue;
+        }
+      }
+    }
+
+    // Match opening <a ...> tag only.
+    if ((c1 !== "a" && c1 !== "A") || lt + 2 >= len || !isSpaceChar(html.charAt(lt + 2))) {
+      i = lt + 1;
       continue;
     }
 
-    // Opening <a ...> tag.
     var attrsStart = lt + 3;
     var gt = findTagEnd(html, attrsStart);
     if (gt >= len) break;
 
-    var attrSlice = html.substring(attrsStart, gt);
-    if (attrSlice.indexOf("=") !== -1) {
-      ATTR_RE.lastIndex = 0;
-      var m;
-      while ((m = ATTR_RE.exec(attrSlice)) !== null) {
-        if (m[1].toLowerCase() !== "href") continue;
-        var quote = "";
-        var rawHref = "";
-        var valStart = -1;
-        if (m[2] !== undefined) {
-          quote = '"';
-          rawHref = m[2];
-          valStart = attrsStart + m.index + m[0].length - rawHref.length - 1;
-        } else if (m[3] !== undefined) {
-          quote = "'";
-          rawHref = m[3];
-          valStart = attrsStart + m.index + m[0].length - rawHref.length - 1;
-        } else if (m[4] !== undefined) {
-          quote = "";
-          rawHref = m[4];
-          valStart = attrsStart + m.index + m[0].length - rawHref.length;
-        } else {
-          continue;
+    var quote = "";
+    var rawHref = "";
+    var valStart = -1;
+
+    // Fast path: <a href="..."> or <a href='...'> with no preceding attributes (avoids RegExp).
+    var p0 = attrsStart;
+    while (p0 < gt && isSpaceChar(html.charAt(p0))) p0++;
+    if (p0 + 6 < gt && html.substring(p0, p0 + 5).toLowerCase() === "href=") {
+      var qch = html.charAt(p0 + 5);
+      if (qch === '"' || qch === "'") {
+        var endQ = html.indexOf(qch, p0 + 6);
+        if (endQ !== -1 && endQ < gt) {
+          quote = qch;
+          valStart = p0 + 6;
+          rawHref = html.substring(valStart, endQ);
         }
-        if (!rawHref) break;
-        var res;
-        if (cache.hasOwnProperty(rawHref)) {
-          res = cache[rawHref];
-        } else {
-          var decodedHref = decodeHTMLEntitiesForHref(rawHref);
-          res = cleanDOMHref(decodedHref, pageParsed);
-          cache[rawHref] = res;
-        }
-        if (res.changed) {
-          var hadAmp = rawHref.toLowerCase().indexOf("&amp;") !== -1;
-          var valEnd = valStart + rawHref.length;
-          var replacement = encodeHrefForAttr(res.url, quote, hadAmp);
-          out.push(html.substring(lastEmit, valStart));
-          out.push(replacement);
-          lastEmit = valEnd;
-          linksCleaned++;
-          relaysUnwrapped += res.unwrapped;
-          paramsRemoved += res.paramsRemoved;
-        }
-        break;
       }
     }
 
-    TAG_SCAN_RE.lastIndex = gt + 1;
+    if (valStart === -1) {
+      var attrSlice = html.substring(attrsStart, gt);
+      if (attrSlice.indexOf("=") !== -1) {
+        ATTR_RE.lastIndex = 0;
+        var m;
+        while ((m = ATTR_RE.exec(attrSlice)) !== null) {
+          if (m[1].toLowerCase() !== "href") continue;
+          if (m[2] !== undefined) {
+            quote = '"';
+            rawHref = m[2];
+            valStart = attrsStart + m.index + m[0].length - rawHref.length - 1;
+          } else if (m[3] !== undefined) {
+            quote = "'";
+            rawHref = m[3];
+            valStart = attrsStart + m.index + m[0].length - rawHref.length - 1;
+          } else if (m[4] !== undefined) {
+            quote = "";
+            rawHref = m[4];
+            valStart = attrsStart + m.index + m[0].length - rawHref.length;
+          }
+          break;
+        }
+      }
+    }
+
+    if (valStart !== -1 && rawHref) {
+      var res;
+      if (cache.hasOwnProperty(rawHref)) {
+        res = cache[rawHref];
+      } else {
+        var decodedHref = decodeHTMLEntitiesForHref(rawHref);
+        res = cleanDOMHref(decodedHref, pageParsed);
+        cache[rawHref] = res;
+      }
+      if (res.changed) {
+        var hadAmp = rawHref.toLowerCase().indexOf("&amp;") !== -1;
+        var valEnd = valStart + rawHref.length;
+        var replacement = encodeHrefForAttr(res.url, quote, hadAmp);
+        out.push(html.substring(lastEmit, valStart));
+        out.push(replacement);
+        lastEmit = valEnd;
+        linksCleaned++;
+        relaysUnwrapped += res.unwrapped;
+        paramsRemoved += res.paramsRemoved;
+      }
+    }
+
+    i = gt + 1;
   }
 
   if (linksCleaned === 0) {

@@ -149,9 +149,33 @@ func TestE2EMicrokernelCoreModulesAndBuiltins(t *testing.T) {
 		t.Fatalf("expected core data-poisoning module to keep NetClient poisoning enabled")
 	}
 
-	// Verify all 6 mounted mods: 2 native core modules + 4 built-in mods.
-	if len(byID) != 6 {
-		t.Fatalf("expected 6 mounted mods (2 native core + 4 built-ins), got %d: %+v", len(byID), byID)
+	// Verify all 7 mounted mods: 2 native core modules + 5 built-in mods.
+	if len(byID) != 7 {
+		t.Fatalf("expected 7 mounted mods (2 native core + 5 built-ins), got %d: %+v", len(byID), byID)
+	}
+
+	// youtube-native: default ON & toggleable.
+	ytNative, ok := byID["youtube-native"]
+	if !ok {
+		t.Fatalf("built-in mod %q not registered", "youtube-native")
+	}
+	if !ytNative.Enabled {
+		t.Fatalf("youtube-native expected Enabled == true by default")
+	}
+	if f.ModManager.IsCore("youtube-native") {
+		t.Fatalf("youtube-native must not be locked as a core module")
+	}
+	if err := f.ModManager.SetEnabled("youtube-native", false); err != nil {
+		t.Fatalf("disabling youtube-native failed: %v", err)
+	}
+	if listByID()["youtube-native"].Enabled {
+		t.Fatalf("youtube-native still enabled after SetEnabled(false)")
+	}
+	if err := f.ModManager.SetEnabled("youtube-native", true); err != nil {
+		t.Fatalf("re-enabling youtube-native failed: %v", err)
+	}
+	if !listByID()["youtube-native"].Enabled {
+		t.Fatalf("youtube-native still disabled after SetEnabled(true)")
 	}
 
 	// clean-links: default ON & toggleable.
@@ -593,6 +617,71 @@ func TestE2ECleanLinksAntiRelayAndDOMRewrite(t *testing.T) {
 	}
 	if !slices.Contains(hrefs, "https://github.com/login/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fapp.example.org%2Fcb") {
 		t.Errorf("expected OAuth link preserved untouched in HitRegions, got %v", hrefs)
+	}
+}
+
+func TestE2EYouTubeNativeRendersDisplayList(t *testing.T) {
+	f := newE2EFrame(t, nil)
+	ytURL := "https://www.youtube.com/results?search_query=cobalt"
+	ytHTML := `<!doctype html><html><head><title>YouTube</title></head><body><ytd-app></ytd-app><script>var ytInitialData = {
+		"contents": {"twoColumnSearchResultsRenderer": {"primaryContents": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": [
+			{"videoRenderer": {
+				"videoId": "dQw4w9WgXcQ",
+				"title": {"simpleText": "Cobalt Browser Deep Dive"},
+				"ownerText": {"simpleText": "Systems Channel"},
+				"shortViewCountText": {"simpleText": "250K views"},
+				"publishedTimeText": {"simpleText": "1 week ago"},
+				"lengthText": {"simpleText": "15:00"}
+			}},
+			{"videoRenderer": {
+				"videoId": "abcDEF_1234",
+				"title": {"simpleText": "Writing a Browser in Go"},
+				"ownerText": {"simpleText": "Go Engineering"},
+				"shortViewCountText": {"simpleText": "95K views"},
+				"publishedTimeText": {"simpleText": "3 days ago"},
+				"lengthText": {"simpleText": "22:10"}
+			}}
+		]}}]}}}}
+	};</script></body></html>`
+
+	hookCtx := &types.ModHookContext{
+		URL:      ytURL,
+		Method:   http.MethodGet,
+		HTML:     ytHTML,
+		Headers:  make(http.Header),
+		Metadata: map[string]string{"resource_type": "document", "page_url": ytURL},
+	}
+	if err := f.ModManager.RunDOMHooks(hookCtx); err != nil {
+		t.Fatalf("RunDOMHooks failed: %v", err)
+	}
+	if hookCtx.Metadata["youtube_native"] != "active" {
+		t.Fatalf("expected youtube-native active, got metadata %+v", hookCtx.Metadata)
+	}
+
+	rendered, err := f.Engine.ParseAndLayout([]byte(hookCtx.HTML), ytURL, nil, 1280, f.ModManager.CollectInjectedCSS(ytURL))
+	if err != nil {
+		t.Fatalf("ParseAndLayout failed: %v", err)
+	}
+	if rendered.Title != "cobalt - YouTube" {
+		t.Errorf("Title = %q, want %q", rendered.Title, "cobalt - YouTube")
+	}
+	if !displayListContainsText(rendered.DisplayList, "Cobalt Browser Deep Dive") {
+		t.Errorf("expected rendered video title in DisplayList, got %v", collectDrawTexts(rendered.DisplayList))
+	}
+	if !displayListContainsText(rendered.DisplayList, "Writing a Browser in Go") {
+		t.Errorf("expected second video title in DisplayList")
+	}
+	var hrefs []string
+	for _, hr := range rendered.DisplayList.HitRegions {
+		if hr.Kind == types.HitLink {
+			hrefs = append(hrefs, hr.Href)
+		}
+	}
+	if !slices.Contains(hrefs, "https://www.youtube.com/watch?v=dQw4w9WgXcQ") {
+		t.Errorf("expected watch link in HitRegions, got %v", hrefs)
+	}
+	if !slices.Contains(hrefs, "https://www.youtube.com/watch?v=abcDEF_1234") {
+		t.Errorf("expected second watch link in HitRegions, got %v", hrefs)
 	}
 }
 

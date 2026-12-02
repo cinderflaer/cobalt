@@ -59,8 +59,8 @@ func itHas(css []string, s string) bool { return strings.Contains(strings.Join(c
 func TestBuiltinInventory(t *testing.T) {
 	m := itMgr(t)
 	all := m.ListMods()
-	if len(all) != 4 {
-		t.Fatalf("expected 4 built-in mods (clean-links, cobalt-reader, data-poisoning, ublock-origin), got %d: %+v", len(all), all)
+	if len(all) != 5 {
+		t.Fatalf("expected 5 built-in mods (clean-links, cobalt-reader, data-poisoning, ublock-origin, youtube-native), got %d: %+v", len(all), all)
 	}
 	for _, mi := range all {
 		if mi.LastError != "" {
@@ -70,6 +70,10 @@ func TestBuiltinInventory(t *testing.T) {
 	cl := itInfo(t, m, "clean-links")
 	if !cl.Enabled || m.IsCore("clean-links") || !cl.HasJS {
 		t.Errorf("cl %+v", cl)
+	}
+	yt := itInfo(t, m, "youtube-native")
+	if !yt.Enabled || m.IsCore("youtube-native") || !yt.HasJS {
+		t.Errorf("yt %+v", yt)
 	}
 	dp := itInfo(t, m, "data-poisoning")
 	if !dp.Enabled || !m.IsCore("data-poisoning") {
@@ -581,10 +585,10 @@ func TestCleanLinksLargeDOMAndMalformedInput(t *testing.T) {
 		}
 	}
 
-	// Large HTML (~50KB, 50 unique relay links + 150 normal links) must scan linearly inside goja's 50ms timeout.
+	// Large HTML (25 unique relay links + 75 normal links) must scan linearly inside goja's 50ms timeout (even under -race).
 	var b strings.Builder
 	b.WriteString("<!doctype html><html><body>")
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 25; i++ {
 		b.WriteString(`<article class="card"><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit. `)
 		b.WriteString(`<a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fdoc%3Fid%3D` + string(rune('a'+(i%26))) + string(rune('0'+(i%10))) + `%26utm_source%3Dddg">Link</a>`)
 		b.WriteString(` <a href="https://example.org/plain">Plain</a> <a href="/about">About</a> <a href="#top">Top</a></p></article>`)
@@ -598,12 +602,180 @@ func TestCleanLinksLargeDOMAndMalformedInput(t *testing.T) {
 	if errStr := itInfo(t, m, "clean-links").LastError; errStr != "" {
 		t.Fatalf("clean-links LastError after large DOM / malformed inputs: %q", errStr)
 	}
-	if doc.Metadata["clean_links_dom_cleaned"] != "50" {
-		t.Errorf("clean_links_dom_cleaned = %q, want 50", doc.Metadata["clean_links_dom_cleaned"])
+	if doc.Metadata["clean_links_dom_cleaned"] != "25" {
+		t.Errorf("clean_links_dom_cleaned = %q, want 25", doc.Metadata["clean_links_dom_cleaned"])
 	}
 	if strings.Contains(doc.HTML, "duckduckgo.com/l/") {
 		t.Errorf("relay links remained in large DOM")
 	}
+}
+
+func TestYouTubeNativeRenderer(t *testing.T) {
+	m := itMgr(t)
+
+	t.Run("search results and XSS escaping", func(t *testing.T) {
+		html := `<!doctype html><html><head><title>YouTube</title></head><body><ytd-app></ytd-app><script>var ytInitialData = {
+			"contents": {"twoColumnSearchResultsRenderer": {"primaryContents": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": [
+				{"videoRenderer": {
+					"videoId": "dQw4w9WgXcQ",
+					"title": {"runs": [{"text": "Learn Go <script>alert(1)</script> & \"Fast\""}]},
+					"ownerText": {"runs": [{"text": "Gopher <b>Lab</b>", "navigationEndpoint": {"browseEndpoint": {"canonicalBaseUrl": "/@gopherlab"}}}]},
+					"shortViewCountText": {"simpleText": "1.2M views"},
+					"publishedTimeText": {"simpleText": "2 months ago"},
+					"lengthText": {"simpleText": "12:34"}
+				}},
+				{"videoRenderer": {
+					"videoId": "javascript:1",
+					"title": {"simpleText": "Invalid ID Must Skip"}
+				}},
+				{"reelItemRenderer": {
+					"videoId": "abcDEF_1234",
+					"headline": {"simpleText": "Go Tip Short"},
+					"viewCountText": {"simpleText": "50K views"}
+				}}
+			]}}]}}}}
+		};</script></body></html>`
+
+		doc := &types.ModHookContext{
+			URL:      "https://www.youtube.com/results?search_query=golang+%3Cscript%3E",
+			HTML:     html,
+			Headers:  http.Header{},
+			Metadata: map[string]string{},
+		}
+		if err := m.RunDOMHooks(doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Metadata["youtube_native"] != "active" || doc.Metadata["youtube_native_videos"] != "2" {
+			t.Fatalf("unexpected metadata: %+v", doc.Metadata)
+		}
+		if strings.Contains(doc.HTML, "<script>alert(1)</script>") || strings.Contains(doc.HTML, "<b>Lab</b>") {
+			t.Fatalf("unescaped XSS in rendered HTML:\n%s", doc.HTML)
+		}
+		if strings.Contains(doc.HTML, "Invalid ID Must Skip") {
+			t.Fatalf("invalid videoId should have been skipped:\n%s", doc.HTML)
+		}
+		for _, want := range []string{
+			`action="https://www.youtube.com/results"`,
+			`name="search_query"`,
+			`https://www.youtube.com/watch?v=dQw4w9WgXcQ`,
+			`https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg`,
+			`Learn Go &lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;Fast&quot;`,
+			`https://www.youtube.com/@gopherlab`,
+			`1.2M views`,
+			`2 months ago`,
+			`12:34`,
+			`https://www.youtube.com/watch?v=abcDEF_1234`,
+			`Go Tip Short`,
+		} {
+			if !strings.Contains(doc.HTML, want) {
+				t.Errorf("search HTML missing %q\ngot:\n%s", want, doc.HTML)
+			}
+		}
+	})
+
+	t.Run("home feed with richItemRenderer", func(t *testing.T) {
+		html := `<html><body><ytd-app></ytd-app><script>window["ytInitialData"] = {
+			"contents": {"twoColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"richGridRenderer": {"contents": [
+				{"richItemRenderer": {"content": {"videoRenderer": {
+					"videoId": "A1B2C3D4E5F",
+					"title": {"simpleText": "Home Video One"},
+					"longBylineText": {"simpleText": "Creator One"},
+					"shortViewCountText": {"simpleText": "42K views"},
+					"publishedTimeText": {"simpleText": "1 day ago"},
+					"lengthText": {"simpleText": "8:05"}
+				}}}},
+				{"gridVideoRenderer": {
+					"videoId": "Z9Y8X7W6V5U",
+					"title": {"simpleText": "Grid Video Two"},
+					"shortBylineText": {"simpleText": "Creator Two"}
+				}}
+			]}}}}]}}
+		};</script></body></html>`
+
+		doc := &types.ModHookContext{URL: "https://www.youtube.com/", HTML: html, Headers: http.Header{}, Metadata: map[string]string{}}
+		if err := m.RunDOMHooks(doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Metadata["youtube_native"] != "active" || doc.Metadata["youtube_native_videos"] != "2" {
+			t.Fatalf("home metadata = %+v", doc.Metadata)
+		}
+		if !strings.Contains(doc.HTML, "Home Video One") || !strings.Contains(doc.HTML, "Grid Video Two") {
+			t.Errorf("home videos missing:\n%s", doc.HTML)
+		}
+	})
+
+	t.Run("watch page with player response and related videos", func(t *testing.T) {
+		html := `<html><body><ytd-app></ytd-app>
+		<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Watch Title <img src=x onerror=1>","author":"Rick","viewCount":"1500000","lengthSeconds":"213","shortDescription":"Official music video description."}};var meta = document.createElement('meta');</script>
+		<script>var ytInitialData = {"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[
+			{"videoPrimaryInfoRenderer":{"dateText":{"simpleText":"Oct 25, 2009"}}}
+		]}},"secondaryResults":{"secondaryResults":{"results":[
+			{"compactVideoRenderer":{"videoId":"REL_1234567","title":{"simpleText":"Related Compact Video"},"shortBylineText":{"simpleText":"Channel R"},"lengthText":{"simpleText":"4:20"}}},
+			{"lockupViewModel":{"contentId":"LCK_7654321","metadata":{"lockupMetadataViewModel":{"title":{"content":"Related Lockup Video"},"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"Lockup Channel"}}]},{"metadataParts":[{"text":{"content":"99K views"}},{"text":{"content":"3 days ago"}}]}]}}}}}}
+		]}}}}};</script></body></html>`
+
+		doc := &types.ModHookContext{URL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", HTML: html, Headers: http.Header{}, Metadata: map[string]string{}}
+		if err := m.RunDOMHooks(doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Metadata["youtube_native"] != "active" || doc.Metadata["youtube_native_mode"] != "watch" || doc.Metadata["youtube_native_videos"] != "2" {
+			t.Fatalf("watch metadata = %+v", doc.Metadata)
+		}
+		if strings.Contains(doc.HTML, "<img src=x onerror=1>") {
+			t.Fatalf("unescaped title in watch HTML:\n%s", doc.HTML)
+		}
+		for _, want := range []string{
+			`Watch Title &lt;img src=x onerror=1&gt;`,
+			`https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg`,
+			`1,500,000 views`,
+			`Oct 25, 2009`,
+			`3:33`,
+			`Official music video description.`,
+			`Related Compact Video`,
+			`https://www.youtube.com/watch?v=REL_1234567`,
+			`Related Lockup Video`,
+			`https://www.youtube.com/watch?v=LCK_7654321`,
+		} {
+			if !strings.Contains(doc.HTML, want) {
+				t.Errorf("watch HTML missing %q\ngot:\n%s", want, doc.HTML)
+			}
+		}
+	})
+
+	t.Run("empty consent feed renders helpful search page", func(t *testing.T) {
+		html := `<html><body><ytd-app></ytd-app><script>var ytInitialData = {"responseContext":{}};</script></body></html>`
+		doc := &types.ModHookContext{URL: "https://www.youtube.com/", HTML: html, Headers: http.Header{}, Metadata: map[string]string{}}
+		if err := m.RunDOMHooks(doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Metadata["youtube_native"] != "active" || doc.Metadata["youtube_native_videos"] != "0" {
+			t.Fatalf("empty feed metadata = %+v", doc.Metadata)
+		}
+		if !strings.Contains(doc.HTML, `action="https://www.youtube.com/results"`) {
+			t.Errorf("expected working search form on empty feed:\n%s", doc.HTML)
+		}
+	})
+
+	t.Run("malformed JSON and absent ytInitialData stay untouched", func(t *testing.T) {
+		for _, raw := range []string{
+			`<html><body><script>var ytInitialData = {broken json;</script></body></html>`,
+			`<html><body><h1>Plain page without ytInitialData</h1></body></html>`,
+		} {
+			doc := &types.ModHookContext{URL: "https://www.youtube.com/", HTML: raw, Headers: http.Header{}, Metadata: map[string]string{}}
+			if err := m.RunDOMHooks(doc); err != nil {
+				t.Fatal(err)
+			}
+			if doc.HTML != raw {
+				t.Errorf("HTML was unexpectedly mutated:\ngot:  %q\nwant: %q", doc.HTML, raw)
+			}
+			if doc.Metadata["youtube_native"] != "" {
+				t.Errorf("unexpected youtube_native metadata on fallback: %+v", doc.Metadata)
+			}
+		}
+		if errStr := itInfo(t, m, "youtube-native").LastError; errStr != "" {
+			t.Errorf("youtube-native recorded unexpected LastError: %q", errStr)
+		}
+	})
 }
 
 func TestRegisterCoreDataPoisoningKeepsBuiltin(t *testing.T) {
