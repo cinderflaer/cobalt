@@ -680,7 +680,6 @@ func (c *ctx) videoURL(id dom.NodeID) string {
 		cn := &c.doc.Nodes[ch]
 		if !cn.Removed && cn.Type == dom.ElementNode && cn.Tag == dom.TagSource {
 			cands = append(cands, c.attr(ch, "src"))
-			break
 		}
 	}
 	cands = append(cands, c.attr(id, "data-cobalt-play"))
