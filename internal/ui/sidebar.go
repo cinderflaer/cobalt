@@ -45,6 +45,7 @@ type SidebarWidget struct {
 	newTab                    widget.Clickable
 	poison, mods, about       widget.Clickable
 	footerTag                 int
+	footerZoneHover           bool
 	collapsed                 widget.Clickable
 }
 
@@ -167,7 +168,7 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 	}
 
 	// Footer hover zone events.
-	footerH := dp(gtx, 110)
+	footerH := dp(gtx, 124)
 	for {
 		ev, ok := gtx.Event(pointer.Filter{Target: &s.footerTag, Kinds: pointer.Enter | pointer.Leave | pointer.Move})
 		if !ok {
@@ -176,20 +177,20 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 		if pe, ok := ev.(pointer.Event); ok {
 			switch pe.Kind {
 			case pointer.Enter, pointer.Move:
-				state.SetFooterHover(true)
+				s.footerZoneHover = true
 			case pointer.Leave, pointer.Cancel:
-				state.SetFooterHover(false)
+				s.footerZoneHover = false
 			}
 		}
 	}
+	state.SetFooterHover(s.footerZoneHover || s.poison.Hovered() || s.mods.Hovered() || s.about.Hovered())
 	{
 		area := clip.Rect(image.Rect(0, h-footerH, w, h)).Push(gtx.Ops)
 		event.Op(gtx.Ops, &s.footerTag)
 		area.Pop()
 	}
 
-	inset := layout.Inset{Left: 10, Right: 10, Top: 10}
-	inset.Left, inset.Right, inset.Top = unit.Dp(10), unit.Dp(10), unit.Dp(10)
+	inset := layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: unit.Dp(10), Bottom: unit.Dp(8)}
 
 	showFooter := state.ShouldShowFooter()
 	sp := func(v int) layout.Spacer { return layout.Spacer{Height: unit.Dp(v)} }
@@ -250,11 +251,7 @@ func (s *SidebarWidget) omniboxView(gtx layout.Context, th *UITheme, state *Brow
 	if state.OmniboxNeedsSync {
 		state.OmniboxNeedsSync = false
 		if !gtx.Focused(&s.omnibox) {
-			u := tab.Page.URL
-			if tab.Route() != RouteWeb {
-				u = ""
-			}
-			s.SyncOmnibox(u)
+			s.SyncOmnibox(tab.Page.URL)
 		}
 	}
 	for {
@@ -340,34 +337,34 @@ func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState) layout
 func (s *SidebarWidget) tabs(gtx layout.Context, th *UITheme, state *BrowserState) layout.Dimensions {
 	rowH := dp(gtx, 32)
 	n := len(state.Tabs)
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			return material.List(th.Material, &s.tabList).Layout(gtx, n, func(gtx layout.Context, i int) layout.Dimensions {
+	return material.List(th.Material, &s.tabList).Layout(gtx, n+1, func(gtx layout.Context, i int) layout.Dimensions {
+		if i < n {
+			return layout.Inset{Bottom: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return s.tabRow(gtx, th, state, i, rowH)
 			})
-		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		}
+		return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			gtx.Constraints.Min.Y = rowH
 			return s.newTab.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				w := gtx.Constraints.Max.X
 				if s.newTab.Hovered() {
 					FillRRect(gtx.Ops, image.Rect(0, 0, w, rowH), dp(gtx, 8), ColorHoverTint)
 				}
-				return layout.Inset{Left: 8, Right: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					gtx.Constraints.Min.Y = rowH
 					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return LayoutIcon(gtx, IconPlus, 14, ColorTextSecondary)
 						}),
-						layout.Rigid(layout.Spacer{Width: 8}.Layout),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return label(gtx, th, 12.5, ColorTextSecondary, "New Tab", font.Normal)
 						}),
 					)
 				})
 			})
-		}),
-	)
+		})
+	})
 }
 
 func (s *SidebarWidget) tabRow(gtx layout.Context, th *UITheme, state *BrowserState, i, rowH int) layout.Dimensions {

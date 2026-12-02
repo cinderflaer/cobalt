@@ -18,6 +18,7 @@ type DrawerCallbacks struct {
 	OnSetModEnabled     func(id string, enabled bool)
 	OnReloadMods        func()
 	OnNavigate          func(rawURL string)
+	IsCoreMod           func(id string) bool
 }
 
 // DrawerWidget renders slide-over inspector drawers.
@@ -219,8 +220,9 @@ func (d *DrawerWidget) mods(gtx layout.Context, th *UITheme, mods []types.ModInf
 			}
 			return d.scroll(gtx, th, len(mods), func(gtx layout.Context, i int) layout.Dimensions {
 				mod := mods[i]
+				isCore := IsCoreMod(mod, cb.IsCoreMod)
 				clk := pgClick(d.modToggle, mod.ID)
-				if clk.Clicked(gtx) && cb.OnSetModEnabled != nil {
+				if !isCore && clk.Clicked(gtx) && cb.OnSetModEnabled != nil {
 					cb.OnSetModEnabled(mod.ID, !mod.Enabled)
 				}
 				return layout.Inset{Bottom: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -258,6 +260,9 @@ func (d *DrawerWidget) mods(gtx layout.Context, th *UITheme, mods []types.ModInf
 							}),
 							layout.Rigid(layout.Spacer{Width: 8}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if isCore {
+									return pgCoreBadge(gtx, th)
+								}
 								return pgSwitch(gtx, th, clk, mod.Enabled, "On", "Off")
 							}))
 					})

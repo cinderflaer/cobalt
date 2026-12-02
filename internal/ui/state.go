@@ -553,3 +553,17 @@ func FormatSpeedPill(timings types.PageTimings) string {
 	}
 	return fmt.Sprintf("FF 133 · %.0f ms", timings.TotalMs)
 }
+
+// IsCoreMod reports whether mod is a locked core Cobalt engine module.
+// It checks both an optional ModManager IsCore(id) checker and the "core" tag in ModInfo.Hooks.
+func IsCoreMod(mod types.ModInfo, isCoreFn func(string) bool) bool {
+	if isCoreFn != nil && isCoreFn(mod.ID) {
+		return true
+	}
+	for _, h := range mod.Hooks {
+		if strings.EqualFold(strings.TrimSpace(h), "core") {
+			return true
+		}
+	}
+	return false
+}

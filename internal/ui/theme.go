@@ -62,14 +62,14 @@ var (
 
 // Layout constants matching the approved Cobalt visual specification.
 const (
-	SidebarWidthDp    = 204
-	ViewportInsetDp   = 8
-	CornerRadiusDp    = 10
-	PillRadiusDp      = 8
-	TileWidthDp       = 54
-	TileHeightDp      = 38
-	DrawerWidthDp     = 348
-	CollapsedRailDp   = 44
+	SidebarWidthDp  = 204
+	ViewportInsetDp = 8
+	CornerRadiusDp  = 10
+	PillRadiusDp    = 8
+	TileWidthDp     = 54
+	TileHeightDp    = 38
+	DrawerWidthDp   = 348
+	CollapsedRailDp = 44
 )
 
 // UITheme holds the Gio material theme and text shaper configured with Go fonts.

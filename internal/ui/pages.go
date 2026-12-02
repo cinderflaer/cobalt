@@ -21,6 +21,7 @@ type PagesCallbacks struct {
 	OnSetModEnabled     func(id string, enabled bool)
 	OnReloadMods        func()
 	OnNavigate          func(rawURL string)
+	IsCoreMod           func(id string) bool
 }
 
 // PagesWidget renders the built-in cobalt:// pages.
@@ -100,6 +101,31 @@ func pgButton(gtx layout.Context, th *UITheme, c *widget.Clickable, txt string, 
 		cl.Add(gtx.Ops)
 		return dims
 	})
+}
+
+// pgCoreBadge renders a crisp muted non-toggleable CORE badge for locked engine modules.
+func pgCoreBadge(gtx layout.Context, th *UITheme) layout.Dimensions {
+	m := op.Record(gtx.Ops)
+	gtx.Constraints.Min = image.Point{}
+	dims := layout.Inset{Top: 5, Bottom: 5, Left: 10, Right: 11}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				sz := gtx.Dp(6)
+				FillRRect(gtx.Ops, image.Rect(0, 0, sz, sz), sz/2, ColorAccentBright)
+				return layout.Dimensions{Size: image.Pt(sz, sz)}
+			}),
+			layout.Rigid(layout.Spacer{Width: 6}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return pgLabel(gtx, th, 11, "CORE", ColorTextSecondary)
+			}),
+		)
+	})
+	cl := m.Stop()
+	rect := image.Rectangle{Max: dims.Size}
+	FillRRect(gtx.Ops, rect, dims.Size.Y/2, ColorActivePill)
+	StrokeRRect(gtx.Ops, rect, dims.Size.Y/2, 1, ColorDivider)
+	cl.Add(gtx.Ops)
+	return dims
 }
 
 // pgSwitch renders a toggle pill showing on/off state.
@@ -395,9 +421,10 @@ func (p *PagesWidget) modsItems(th *UITheme, mods []types.ModInfo, modDirs []str
 	}
 	for _, mod := range mods {
 		mod := mod
+		isCore := IsCoreMod(mod, cb.IsCoreMod)
 		clk := pgClick(p.modToggle, mod.ID)
 		items = append(items, func(gtx layout.Context) layout.Dimensions {
-			if clk.Clicked(gtx) && cb.OnSetModEnabled != nil {
+			if !isCore && clk.Clicked(gtx) && cb.OnSetModEnabled != nil {
 				cb.OnSetModEnabled(mod.ID, !mod.Enabled)
 			}
 			return pgSurface(gtx, ColorSurface, ColorBorderSoft, CornerRadiusDp, 16, func(gtx layout.Context) layout.Dimensions {
@@ -422,6 +449,9 @@ func (p *PagesWidget) modsItems(th *UITheme, mods []types.ModInfo, modDirs []str
 									}))
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if isCore {
+									return pgCoreBadge(gtx, th)
+								}
 								return pgSwitch(gtx, th, clk, mod.Enabled, "Enabled", "Disabled")
 							}))
 					}),
@@ -462,6 +492,9 @@ func pgBadges(gtx layout.Context, th *UITheme, mod types.ModInfo) layout.Dimensi
 		add("CSS", ColorCyan, ColorCyanSoft)
 	}
 	for _, h := range mod.Hooks {
+		if strings.EqualFold(strings.TrimSpace(h), "core") {
+			continue
+		}
 		add(h, ColorAccentBright, ColorAccentSoft)
 	}
 	for i, m := range mod.Matches {

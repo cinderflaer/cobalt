@@ -247,6 +247,7 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 	}
 	for {
 		ev, ok := gtx.Event(
+			key.FocusFilter{Target: v},
 			key.Filter{Focus: v, Name: key.NamePageUp},
 			key.Filter{Focus: v, Name: key.NamePageDown},
 			key.Filter{Focus: v, Name: key.NameUpArrow},
@@ -324,6 +325,9 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 	// Register input area and cursor.
 	area := clip.Rect(image.Rectangle{Max: size}).Push(ops)
 	event.Op(ops, v)
+	if page.FocusedInputID != "" {
+		key.InputHintOp{Tag: v, Hint: key.HintAny}.Add(ops)
+	}
 	cursorSet := false
 	if tab.HoverURL != "" {
 		pointer.CursorPointer.Add(ops)
@@ -540,7 +544,10 @@ func (v *ViewportWidget) drawLabel(gtx layout.Context, th *UITheme, s string, si
 	m := op.Record(gtx.Ops)
 	paint.ColorOp{Color: col}.Add(gtx.Ops)
 	cm := m.Stop()
-	spPx := sizeDp * gtx.Metric.PxPerDp / gtx.Metric.PxPerSp
+	spPx := sizeDp
+	if gtx.Metric.PxPerSp > 0 && gtx.Metric.PxPerDp > 0 {
+		spPx = sizeDp * gtx.Metric.PxPerDp / gtx.Metric.PxPerSp
+	}
 	widget.Label{Alignment: align}.Layout(g, th.Shaper, fnt, unit.Sp(spPx), s, cm)
 }
 
@@ -633,6 +640,9 @@ func (v *ViewportWidget) layoutError(gtx layout.Context, th *UITheme, tab *Tab, 
 		cb.OnReload()
 	}
 	scale := gtx.Metric.PxPerDp
+	if scale <= 0 {
+		scale = 1
+	}
 	size := gtx.Constraints.Max
 	cw := minInt(size.X-int(32*scale), int(460*scale))
 	ch := int(220 * scale)
