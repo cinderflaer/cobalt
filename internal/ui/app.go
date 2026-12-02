@@ -330,6 +330,9 @@ func (a *BrowserApp) goForward() {
 func (a *BrowserApp) submitForm(action, method string, values map[string]string) {
 	tab := a.state.CurrentTab()
 	targetURL, postBody, isPost := BuildFormSubmissionURL(tab.Page.URL, action, method, values)
+	if !AllowPageInitiatedNavigation(tab.Page.URL, targetURL) {
+		return // untrusted page must not reach cobalt://, file:, javascript:, etc.
+	}
 	target, route := a.state.NavigateTab(tab, targetURL, true)
 	if route == RouteWeb {
 		reqMethod := http.MethodGet

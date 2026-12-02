@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -15,7 +16,32 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
-const maxCachedImages = 128
+const (
+	maxCachedImages = 128
+	// Decode limits: reject pixel bombs from the header before allocating pixels.
+	maxImageInputBytes = 20 << 20
+	maxImageDimension  = 16384
+	maxImagePixels     = 16 << 20 // 16 Mpx (~64 MiB RGBA)
+	maxCacheBytes      = 256 << 20
+	maxFailedEntries   = 4096
+)
+
+// decodeBounded decodes data only if its declared dimensions are sane.
+func decodeBounded(data []byte) (image.Image, error) {
+	if len(data) > maxImageInputBytes {
+		return nil, errors.New("image: input too large")
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxImageDimension || cfg.Height > maxImageDimension ||
+		int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+		return nil, errors.New("image: dimensions exceed limit")
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	return img, err
+}
 
 type cachedImage struct {
 	op   paint.ImageOp
@@ -29,6 +55,7 @@ type ImageCache struct {
 	onReady  func()
 	items    map[string]cachedImage
 	order    []string
+	bytesUsed int64
 	inflight map[string]bool
 	failed   map[string]bool
 }
@@ -47,14 +74,28 @@ func NewImageCache(netClient types.NetClient, onReady func()) *ImageCache {
 func (c *ImageCache) store(key string, ci cachedImage) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.items[key]; !ok {
+	cost := int64(ci.size.X) * int64(ci.size.Y) * 4
+	if old, ok := c.items[key]; ok {
+		c.bytesUsed -= int64(old.size.X) * int64(old.size.Y) * 4
+	} else {
 		c.order = append(c.order, key)
-		for len(c.order) > maxCachedImages {
-			delete(c.items, c.order[0])
-			c.order = c.order[1:]
-		}
 	}
 	c.items[key] = ci
+	c.bytesUsed += cost
+	for len(c.order) > 1 && (len(c.order) > maxCachedImages || c.bytesUsed > maxCacheBytes) {
+		if old, ok := c.items[c.order[0]]; ok {
+			c.bytesUsed -= int64(old.size.X) * int64(old.size.Y) * 4
+		}
+		delete(c.items, c.order[0])
+		c.order = c.order[1:]
+	}
+}
+
+func (c *ImageCache) markFailedLocked(key string) {
+	if len(c.failed) >= maxFailedEntries {
+		c.failed = map[string]bool{}
+	}
+	c.failed[key] = true
 }
 
 func (c *ImageCache) lookup(key string) (cachedImage, bool) {
@@ -75,10 +116,10 @@ func (c *ImageCache) DecodeBytes(key string, data []byte) (paint.ImageOp, image.
 	if bad || len(data) == 0 {
 		return paint.ImageOp{}, image.Point{}, false
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, err := decodeBounded(data)
 	if err != nil {
 		c.mu.Lock()
-		c.failed[key] = true
+		c.markFailedLocked(key)
 		c.mu.Unlock()
 		return paint.ImageOp{}, image.Point{}, false
 	}
@@ -91,6 +132,10 @@ func (c *ImageCache) DecodeBytes(key string, data []byte) (paint.ImageOp, image.
 func (c *ImageCache) GetOrFetch(ctx context.Context, imgURL string) (paint.ImageOp, image.Point, bool) {
 	if ci, ok := c.lookup(imgURL); ok {
 		return ci.op, ci.size, true
+	}
+	// Subresources may only be fetched over http(s): never cobalt://, file:, javascript:.
+	if !IsWebURL(imgURL) {
+		return paint.ImageOp{}, image.Point{}, false
 	}
 	c.mu.Lock()
 	if imgURL == "" || c.net == nil || c.inflight[imgURL] || c.failed[imgURL] {
@@ -106,7 +151,7 @@ func (c *ImageCache) GetOrFetch(ctx context.Context, imgURL string) (paint.Image
 			c.mu.Lock()
 			delete(c.inflight, imgURL)
 			if !ok {
-				c.failed[imgURL] = true
+				c.markFailedLocked(imgURL)
 			}
 			c.mu.Unlock()
 			if c.onReady != nil {
@@ -128,7 +173,7 @@ func (c *ImageCache) GetOrFetch(ctx context.Context, imgURL string) (paint.Image
 		if err != nil || resp == nil || len(resp.Body) == 0 {
 			return
 		}
-		img, _, err := image.Decode(bytes.NewReader(resp.Body))
+		img, err := decodeBounded(resp.Body)
 		if err != nil {
 			return
 		}

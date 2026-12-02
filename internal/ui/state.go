@@ -567,3 +567,30 @@ func IsCoreMod(mod types.ModInfo, isCoreFn func(string) bool) bool {
 	}
 	return false
 }
+
+// IsWebURL reports whether raw is an absolute http(s) URL.
+func IsWebURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	s := strings.ToLower(u.Scheme)
+	return (s == "http" || s == "https") && u.Host != ""
+}
+
+// IsInternalURL reports whether raw addresses a privileged cobalt:// / about: page.
+func IsInternalURL(raw string) bool {
+	l := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(l, "cobalt:") || strings.HasPrefix(l, "about:")
+}
+
+// AllowPageInitiatedNavigation decides whether content on the page at fromURL may
+// navigate to target (link click, form submission). Untrusted web pages may only
+// reach http(s) URLs; privileged cobalt:// pages are only reachable from the
+// omnibox/UI chrome or from other internal pages.
+func AllowPageInitiatedNavigation(fromURL, target string) bool {
+	if IsWebURL(target) {
+		return true
+	}
+	return IsInternalURL(fromURL) && IsInternalURL(target)
+}

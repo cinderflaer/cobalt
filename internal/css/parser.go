@@ -339,11 +339,20 @@ const maxVarDepth = 16
 // ResolveVars substitutes var(--x[, fallback]) using lookup. It returns false if
 // a variable is undefined without fallback or a cycle/depth limit is hit.
 func ResolveVars(val string, lookup func(string) (string, bool)) (string, bool) {
-	return resolveVars(val, lookup, 0)
+	budget := maxVarExpansion
+	return resolveVars(val, lookup, 0, &budget)
 }
 
-func resolveVars(val string, lookup func(string) (string, bool), depth int) (string, bool) {
+// maxVarExpansion caps the total bytes produced/scanned by one var() resolution so
+// exponential fan-out ("billion laughs") chains cannot exhaust CPU or memory.
+const maxVarExpansion = 1 << 16
+
+func resolveVars(val string, lookup func(string) (string, bool), depth int, budget *int) (string, bool) {
 	if depth > maxVarDepth {
+		return "", false
+	}
+	*budget -= len(val) + 1
+	if *budget < 0 {
 		return "", false
 	}
 	if !strings.Contains(val, "var(") {
@@ -380,7 +389,7 @@ func resolveVars(val string, lookup func(string) (string, bool), depth int) (str
 		}
 		name = strings.TrimSpace(name)
 		if v, ok := lookup(name); ok {
-			r, ok := resolveVars(v, lookup, depth+1)
+			r, ok := resolveVars(v, lookup, depth+1, budget)
 			if ok {
 				sb.WriteString(strings.TrimSpace(r))
 				val = val[j:]
@@ -392,7 +401,7 @@ func resolveVars(val string, lookup func(string) (string, bool), depth int) (str
 		} else if !hasFB {
 			return "", false
 		}
-		r, ok := resolveVars(fb, lookup, depth+1)
+		r, ok := resolveVars(fb, lookup, depth+1, budget)
 		if !ok {
 			return "", false
 		}

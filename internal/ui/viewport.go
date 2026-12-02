@@ -204,7 +204,9 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 			case types.HitLink:
 				page.FocusedInputID = ""
 				if cb.OnNavigate != nil {
-					cb.OnNavigate(ResolveRelativeURL(page.URL, r.Href))
+					if target := ResolveRelativeURL(page.URL, r.Href); AllowPageInitiatedNavigation(page.URL, target) {
+						cb.OnNavigate(target)
+					}
 				}
 			case types.HitInput, types.HitTextarea:
 				page.FocusedInputID = r.ID
