@@ -38,10 +38,6 @@ func (r *pageRuntime) rejectedPromise(err error) goja.Value {
 	return r.vm.ToValue(p)
 }
 
-func isNullish(v goja.Value) bool {
-	return v == nil || goja.IsUndefined(v) || goja.IsNull(v)
-}
-
 func validHeaderToken(s string) bool {
 	if s == "" {
 		return false
