@@ -30,7 +30,6 @@ type SidebarCallbacks struct {
 	OnSelectTab          func(index int)
 	OnCloseTab           func(index int)
 	OnTogglePinTab       func(index int)
-	OnUnpinTile          func(index int)
 	OnNewTab             func()
 	OnTogglePoisonDrawer func()
 	OnToggleModsDrawer   func()
@@ -42,6 +41,8 @@ type SidebarWidget struct {
 	imgCache                  *ImageCache
 	toggle, back, fwd, reload widget.Clickable
 	omnibox                   widget.Editor
+	wasFocused                bool
+	focusPending              bool
 	tiles                     []widget.Clickable
 	tileUnpins                []widget.Clickable
 	tabList                   widget.List
@@ -64,10 +65,19 @@ func NewSidebarWidget(imgCache *ImageCache) *SidebarWidget {
 	return s
 }
 
-// SyncOmnibox replaces the omnibox text with rawURL and resets scroll to the start so the URL prefix is visible.
+// SyncOmnibox updates the omnibox display text to DisplayHost(rawURL) when unfocused.
 func (s *SidebarWidget) SyncOmnibox(rawURL string) {
-	s.omnibox.SetText(rawURL)
+	if s.wasFocused {
+		return
+	}
+	s.omnibox.SetText(DisplayHost(rawURL))
 	s.omnibox.SetCaret(0, 0)
+}
+
+// ClearOmniboxFocus resets tracked omnibox focus state (e.g. when the sidebar collapses).
+func (s *SidebarWidget) ClearOmniboxFocus() {
+	s.wasFocused = false
+	s.focusPending = false
 }
 
 func fire(f func()) {
@@ -148,46 +158,59 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 	if s.reload.Clicked(gtx) {
 		fire(cb.OnReloadOrStop)
 	}
-	for len(s.tiles) < len(state.QuickTiles) {
-		s.tiles = append(s.tiles, widget.Clickable{})
-		s.tileUnpins = append(s.tileUnpins, widget.Clickable{})
-	}
-	for i := range state.QuickTiles {
-		if s.tileUnpins[i].Clicked(gtx) {
-			if cb.OnUnpinTile != nil {
-				cb.OnUnpinTile(i)
-			}
-			break
-		}
-		if s.tiles[i].Clicked(gtx) && cb.OnNavigate != nil {
-			cb.OnNavigate(state.QuickTiles[i].URL)
-		}
-	}
 	if s.newTab.Clicked(gtx) {
 		fire(cb.OnNewTab)
 	}
-	for len(s.tabClicks) < len(state.Tabs) {
+	for len(s.tiles) < len(state.Tabs) {
+		s.tiles = append(s.tiles, widget.Clickable{})
+		s.tileUnpins = append(s.tileUnpins, widget.Clickable{})
 		s.tabClicks = append(s.tabClicks, widget.Clickable{})
 		s.tabPins = append(s.tabPins, widget.Clickable{})
 		s.tabCloses = append(s.tabCloses, widget.Clickable{})
 	}
-	for i := range state.Tabs {
-		if s.tabCloses[i].Clicked(gtx) {
-			if cb.OnCloseTab != nil {
-				cb.OnCloseTab(i)
-			}
-			break
+	for i, t := range state.Tabs {
+		if t == nil {
+			continue
 		}
-		if s.tabPins[i].Clicked(gtx) {
-			if cb.OnTogglePinTab != nil {
-				cb.OnTogglePinTab(i)
+		if t.Pinned {
+			if s.tileUnpins[i].Clicked(gtx) {
+				if cb.OnTogglePinTab != nil {
+					cb.OnTogglePinTab(i)
+				}
+				break
 			}
-			break
-		}
-		if s.tabClicks[i].Clicked(gtx) && cb.OnSelectTab != nil {
-			cb.OnSelectTab(i)
+			if s.tiles[i].Clicked(gtx) && cb.OnSelectTab != nil {
+				cb.OnSelectTab(i)
+			}
+		} else {
+			if s.tabCloses[i].Clicked(gtx) {
+				if cb.OnCloseTab != nil {
+					cb.OnCloseTab(i)
+				}
+				break
+			}
+			if s.tabPins[i].Clicked(gtx) {
+				if cb.OnTogglePinTab != nil {
+					cb.OnTogglePinTab(i)
+				}
+				break
+			}
+			if s.tabClicks[i].Clicked(gtx) && cb.OnSelectTab != nil {
+				cb.OnSelectTab(i)
+			}
 		}
 	}
+	// Re-sync slice capacity and current tab after any click callbacks above.
+	for len(s.tiles) < len(state.Tabs) {
+		s.tiles = append(s.tiles, widget.Clickable{})
+		s.tileUnpins = append(s.tileUnpins, widget.Clickable{})
+		s.tabClicks = append(s.tabClicks, widget.Clickable{})
+		s.tabPins = append(s.tabPins, widget.Clickable{})
+		s.tabCloses = append(s.tabCloses, widget.Clickable{})
+	}
+	tab = state.CurrentTab()
+	pinnedIdx := state.PinnedTabIndices()
+	unpinnedIdx := state.UnpinnedTabIndices()
 
 	// Footer hover zone events (strictly hidden unless pointer enters the bottom reveal zone or a drawer is open).
 	footerH := dp(gtx, 120)
@@ -225,14 +248,14 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return s.omniboxView(gtx, th, state, tab, cb) }),
 			layout.Rigid(sp(10).Layout),
 		)
-		if len(state.QuickTiles) > 0 {
+		if len(pinnedIdx) > 0 {
 			children = append(children,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return s.tileGrid(gtx, state) }),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions { return s.tileGrid(gtx, state, pinnedIdx) }),
 				layout.Rigid(sp(12).Layout),
 			)
 		}
 		children = append(children,
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return s.tabs(gtx, th, state) }),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return s.tabs(gtx, th, state, unpinnedIdx) }),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				gtx.Constraints.Min.Y = footerH
 				gtx.Constraints.Max.Y = footerH
@@ -275,26 +298,66 @@ func (s *SidebarWidget) topRow(gtx layout.Context, th *UITheme, tab *Tab) layout
 }
 
 func (s *SidebarWidget) omniboxView(gtx layout.Context, th *UITheme, state *BrowserState, tab *Tab, cb SidebarCallbacks) layout.Dimensions {
+	focused := gtx.Focused(&s.omnibox)
 	if state.FocusOmniboxPending {
 		state.FocusOmniboxPending = false
 		gtx.Execute(key.FocusCmd{Tag: &s.omnibox})
+		s.omnibox.SetText(EditableOmniboxURL(tab.Page.URL))
 		s.omnibox.SetCaret(0, s.omnibox.Len())
+		s.wasFocused = true
+		s.focusPending = true
+		state.OmniboxNeedsSync = false
+	} else if focused {
+		s.focusPending = false
+		if !s.wasFocused {
+			s.wasFocused = true
+			s.omnibox.SetText(EditableOmniboxURL(tab.Page.URL))
+			s.omnibox.SetCaret(0, s.omnibox.Len())
+		}
+	} else if s.focusPending {
+		s.focusPending = false
+		s.wasFocused = false
+		s.omnibox.SetText(DisplayHost(tab.Page.URL))
+		s.omnibox.SetCaret(0, 0)
+	} else if s.wasFocused {
+		s.wasFocused = false
+		s.omnibox.SetText(DisplayHost(tab.Page.URL))
+		s.omnibox.SetCaret(0, 0)
 	}
+
 	if state.OmniboxNeedsSync {
 		state.OmniboxNeedsSync = false
-		if !gtx.Focused(&s.omnibox) {
+		if !focused && !s.wasFocused {
 			s.SyncOmnibox(tab.Page.URL)
 		}
 	}
+
+	submitted := false
 	for {
 		ev, ok := s.omnibox.Update(gtx)
 		if !ok {
 			break
 		}
-		if _, ok := ev.(widget.SubmitEvent); ok && cb.OnNavigate != nil {
-			cb.OnNavigate(s.omnibox.Text())
+		if _, ok := ev.(widget.SubmitEvent); ok {
+			query := s.omnibox.Text()
+			if cb.OnNavigate != nil {
+				cb.OnNavigate(query)
+			}
+			gtx.Execute(key.FocusCmd{Tag: nil})
+			s.wasFocused = false
+			s.focusPending = false
+			curURL := tab.Page.URL
+			if cur := state.CurrentTab(); cur != nil {
+				curURL = cur.Page.URL
+			}
+			s.omnibox.SetText(DisplayHost(curURL))
+			s.omnibox.SetCaret(0, 0)
+			state.OmniboxNeedsSync = false
+			submitted = true
 		}
 	}
+
+	isFocusedVisual := (focused || s.focusPending) && !submitted
 	height := dp(gtx, 34)
 	width := gtx.Constraints.Max.X
 	rad := dp(gtx, 8)
@@ -302,7 +365,7 @@ func (s *SidebarWidget) omniboxView(gtx layout.Context, th *UITheme, state *Brow
 	FillRRect(gtx.Ops, r, rad, ColorOmniboxBg)
 	border := ColorOmniboxBorder
 	strokeW := float32(1)
-	if gtx.Focused(&s.omnibox) {
+	if isFocusedVisual {
 		border = ColorAccentBright
 		strokeW = 1.25
 	}
@@ -315,7 +378,7 @@ func (s *SidebarWidget) omniboxView(gtx layout.Context, th *UITheme, state *Brow
 	return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			gtx.Constraints.Min = image.Pt(gtx.Constraints.Max.X, 0)
-			e := material.Editor(th.Material, &s.omnibox, "Search or enter address")
+			e := material.Editor(th.Material, &s.omnibox, "Search or URL")
 			e.TextSize = unit.Sp(12.5)
 			e.Color = ColorTextPrimary
 			e.HintColor = ColorTextMuted
@@ -335,14 +398,10 @@ func clamp01(v, def float32) float32 {
 	return v
 }
 
-func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState) layout.Dimensions {
-	n := len(state.QuickTiles)
+func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState, pinnedIdx []int) layout.Dimensions {
+	n := len(pinnedIdx)
 	if n == 0 {
 		return layout.Dimensions{}
-	}
-	for len(s.tiles) < n {
-		s.tiles = append(s.tiles, widget.Clickable{})
-		s.tileUnpins = append(s.tileUnpins, widget.Clickable{})
 	}
 	total := gtx.Constraints.Max.X
 	gap := dp(gtx, 7)
@@ -352,9 +411,9 @@ func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState) layout
 	}
 	tl := dp(gtx, TileHeightDp)
 	rad := dp(gtx, 7)
-	unpinSide := dp(gtx, 15)
+	unpinSide := dp(gtx, 16)
 	unpinPad := dp(gtx, 2)
-	for i := 0; i < n; i++ {
+	for i, tabIdx := range pinnedIdx {
 		row, colI := i/3, i%3
 		x := colI * (tw + gap)
 		// Align the right edge of the last column flush with the omnibox & tab pills.
@@ -364,22 +423,29 @@ func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState) layout
 		}
 		y := row * (tl + gap)
 		st := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
-		tile := state.QuickTiles[i]
-		hov := s.tiles[i].Hovered() || s.tileUnpins[i].Hovered()
+		tab := state.Tabs[tabIdx]
+		active := tabIdx == state.ActiveTab
+		hov := s.tiles[tabIdx].Hovered() || s.tileUnpins[tabIdx].Hovered()
 
 		g := gtx
 		g.Constraints = layout.Exact(image.Pt(tileW, tl))
-		s.tiles[i].Layout(g, func(gtx layout.Context) layout.Dimensions {
+		s.tiles[tabIdx].Layout(g, func(gtx layout.Context) layout.Dimensions {
 			r := image.Rect(0, 0, tileW, tl)
 			bg := ColorTileBg
-			if hov {
+			borderCol := ColorBorderSoft
+			strokeW := float32(1)
+			if active {
+				bg = ColorActivePill
+				borderCol = ColorAccentBright
+				strokeW = 1.5
+			} else if hov {
 				bg = ColorHoverTint
 			}
 			FillRRect(gtx.Ops, r, rad, bg)
-			StrokeRRect(gtx.Ops, r, rad, 1, ColorBorderSoft)
+			StrokeRRect(gtx.Ops, r, rad, strokeW, borderCol)
 
 			if s.imgCache != nil {
-				if imgOp, imgSz, ok := s.imgCache.GetOrFetchFavicon(context.Background(), tile.FaviconURL, tile.URL); ok {
+				if imgOp, imgSz, ok := s.imgCache.GetOrFetchFavicon(context.Background(), tab.Page.FaviconURL, tab.Page.URL); ok {
 					favPx := dp(gtx, 20)
 					o := op.Offset(image.Pt((tileW-favPx)/2, (tl-favPx)/2)).Push(gtx.Ops)
 					DrawFavicon(gtx.Ops, imgOp, imgSz, favPx, dp(gtx, 4))
@@ -399,11 +465,11 @@ func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState) layout
 		ug := gtx
 		ug.Constraints = layout.Exact(image.Pt(unpinSide, unpinSide))
 		uo := op.Offset(image.Pt(tileW-unpinSide-unpinPad, unpinPad)).Push(gtx.Ops)
-		s.tileUnpins[i].Layout(ug, func(gtx layout.Context) layout.Dimensions {
+		s.tileUnpins[tabIdx].Layout(ug, func(gtx layout.Context) layout.Dimensions {
 			if hov {
 				badgeCol := WithAlpha(ColorSurfaceDeep, 0xD8)
 				iconCol := ColorTextSecondary
-				if s.tileUnpins[i].Hovered() {
+				if s.tileUnpins[tabIdx].Hovered() {
 					badgeCol = WithAlpha(ColorWindowBg, 0xF2)
 					iconCol = ColorTextPrimary
 				}
@@ -422,13 +488,13 @@ func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState) layout
 	return layout.Dimensions{Size: image.Pt(total, rows*tl+(rows-1)*gap)}
 }
 
-func (s *SidebarWidget) tabs(gtx layout.Context, th *UITheme, state *BrowserState) layout.Dimensions {
-	rowH := dp(gtx, 33)
-	n := len(state.Tabs)
+func (s *SidebarWidget) tabs(gtx layout.Context, th *UITheme, state *BrowserState, unpinnedIdx []int) layout.Dimensions {
+	rowH := dp(gtx, 34)
+	n := len(unpinnedIdx)
 	return s.tabList.List.Layout(gtx, n+1, func(gtx layout.Context, i int) layout.Dimensions {
 		if i < n {
 			return layout.Inset{Bottom: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return s.tabRow(gtx, th, state, i, rowH)
+				return s.tabRow(gtx, th, state, unpinnedIdx[i], rowH)
 			})
 		}
 		return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -468,7 +534,6 @@ func (s *SidebarWidget) tabRow(gtx layout.Context, th *UITheme, state *BrowserSt
 	active := i == state.ActiveTab
 	w := gtx.Constraints.Max.X
 	isWeb := IsWebURL(tab.Page.URL)
-	pinned := isWeb && state.IsPinned(tab.Page.URL)
 	hov := s.tabClicks[i].Hovered() || s.tabCloses[i].Hovered() || (isWeb && s.tabPins[i].Hovered())
 	r := image.Rect(0, 0, w, rowH)
 	if active {
@@ -478,17 +543,23 @@ func (s *SidebarWidget) tabRow(gtx layout.Context, th *UITheme, state *BrowserSt
 		FillRRect(gtx.Ops, r, dp(gtx, 8), ColorHoverTint)
 	}
 	gtx.Constraints = layout.Exact(image.Pt(w, rowH))
-	closeW := dp(gtx, 22)
-	pinW := dp(gtx, 22)
+
+	btnSide := dp(gtx, 24)
+	btnY := (rowH - btnSide) / 2
+	btnGap := dp(gtx, 2)
+	rightPad := dp(gtx, 4)
+	closeX := w - rightPad - btnSide
+	pinX := closeX - btnGap - btnSide
+	btnRad := dp(gtx, 6)
 	showActions := hov
 
 	// Title/click area.
 	contentW := w - dp(gtx, 8)
 	if showActions {
 		if isWeb {
-			contentW = w - closeW - pinW
+			contentW = pinX - dp(gtx, 2)
 		} else {
-			contentW = w - closeW
+			contentW = closeX - dp(gtx, 2)
 		}
 	}
 	if contentW < dp(gtx, 40) {
@@ -520,45 +591,45 @@ func (s *SidebarWidget) tabRow(gtx layout.Context, th *UITheme, state *BrowserSt
 		})
 	})
 
-	// Subtle pin/unpin button for web tabs (revealed on hover, next to close button).
+	// Comfortable 24x24dp pin button for web tabs (revealed on hover, next to close button).
 	if isWeb {
 		pg := gtx
-		pg.Constraints = layout.Exact(image.Pt(pinW, rowH))
-		pst := op.Offset(image.Pt(w-closeW-pinW, 0)).Push(gtx.Ops)
+		pg.Constraints = layout.Exact(image.Pt(btnSide, btnSide))
+		pst := op.Offset(image.Pt(pinX, btnY)).Push(gtx.Ops)
 		s.tabPins[i].Layout(pg, func(gtx layout.Context) layout.Dimensions {
 			if showActions {
-				c := ColorTextMuted
-				if pinned {
-					c = ColorAccentBright
-				} else if s.tabPins[i].Hovered() {
+				c := ColorTextSecondary
+				if s.tabPins[i].Hovered() {
+					FillRRect(gtx.Ops, image.Rect(0, 0, btnSide, btnSide), btnRad, ColorHoverTint)
 					c = ColorTextPrimary
 				}
-				icp := dp(gtx, 12)
-				o := op.Offset(image.Pt((pinW-icp)/2, (rowH-icp)/2)).Push(gtx.Ops)
+				icp := dp(gtx, 13)
+				o := op.Offset(image.Pt((btnSide-icp)/2, (btnSide-icp)/2)).Push(gtx.Ops)
 				DrawIcon(gtx.Ops, IconPin, icp, c)
 				o.Pop()
 			}
-			return layout.Dimensions{Size: image.Pt(pinW, rowH)}
+			return layout.Dimensions{Size: image.Pt(btnSide, btnSide)}
 		})
 		pst.Pop()
 	}
 
-	// Close button (cleanly revealed on row hover).
+	// Comfortable 24x24dp close button with crisp 12dp × glyph (revealed on row hover).
 	cg := gtx
-	cg.Constraints = layout.Exact(image.Pt(closeW, rowH))
-	st := op.Offset(image.Pt(w-closeW, 0)).Push(gtx.Ops)
+	cg.Constraints = layout.Exact(image.Pt(btnSide, btnSide))
+	st := op.Offset(image.Pt(closeX, btnY)).Push(gtx.Ops)
 	s.tabCloses[i].Layout(cg, func(gtx layout.Context) layout.Dimensions {
 		if showActions {
-			c := ColorTextMuted
+			c := ColorTextSecondary
 			if s.tabCloses[i].Hovered() {
+				FillRRect(gtx.Ops, image.Rect(0, 0, btnSide, btnSide), btnRad, ColorHoverTint)
 				c = ColorTextPrimary
 			}
-			icp := dp(gtx, 11)
-			o := op.Offset(image.Pt((closeW-icp)/2, (rowH-icp)/2)).Push(gtx.Ops)
+			icp := dp(gtx, 12)
+			o := op.Offset(image.Pt((btnSide-icp)/2, (btnSide-icp)/2)).Push(gtx.Ops)
 			DrawIcon(gtx.Ops, IconClose, icp, c)
 			o.Pop()
 		}
-		return layout.Dimensions{Size: image.Pt(closeW, rowH)}
+		return layout.Dimensions{Size: image.Pt(btnSide, btnSide)}
 	})
 	st.Pop()
 	return layout.Dimensions{Size: image.Pt(w, rowH)}

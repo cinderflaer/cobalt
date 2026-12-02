@@ -29,6 +29,7 @@ const (
 	IconSpeed
 	IconHomeTab
 	IconGlobe
+	IconSearch
 )
 
 // TabIcon selects a clean monochrome fallback icon for a tab based on its route.
@@ -152,12 +153,19 @@ func DrawIcon(ops *op.Ops, kind IconKind, sizePx int, col color.NRGBA) {
 		ip.line(18.5, 8.6)
 		ip.line(14.3, 8.3)
 		ip.stroke(sw, col)
-	case IconStop, IconClose:
+	case IconStop:
 		ip.move(6.8, 6.8)
 		ip.line(17.2, 17.2)
 		ip.move(17.2, 6.8)
 		ip.line(6.8, 17.2)
-		ip.stroke(sw, col)
+		ip.stroke(1.8, col)
+	case IconClose:
+		// Crisp bold × glyph (~1.6dp stroke when drawn at 12dp).
+		ip.move(5.8, 5.8)
+		ip.line(18.2, 18.2)
+		ip.move(18.2, 5.8)
+		ip.line(5.8, 18.2)
+		ip.stroke(3.2, col)
 	case IconPlus:
 		ip.move(12, 5.5)
 		ip.line(12, 18.5)
@@ -232,6 +240,12 @@ func DrawIcon(ops *op.Ops, kind IconKind, sizePx int, col color.NRGBA) {
 		ip.line(12.6, 10.6)
 		ip.p.Close()
 		ip.fill(col)
+	case IconSearch:
+		ip.circle(10.5, 10.5, 6.2)
+		ip.stroke(1.7, col)
+		ip.move(15.1, 15.1)
+		ip.line(19.8, 19.8)
+		ip.stroke(1.85, col)
 	}
 	ip.p.End() // discard any trailing empty path
 }

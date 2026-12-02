@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"strings"
 
+	"gioui.org/io/key"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
@@ -26,19 +27,23 @@ type PagesCallbacks struct {
 
 // PagesWidget renders the built-in cobalt:// pages.
 type PagesWidget struct {
-	list      widget.List
-	toggle    widget.Clickable
-	burst     widget.Clickable
-	reload    widget.Clickable
-	modToggle map[string]*widget.Clickable
+	list       widget.List
+	homeSearch widget.Editor
+	toggle     widget.Clickable
+	burst      widget.Clickable
+	reload     widget.Clickable
+	modToggle  map[string]*widget.Clickable
 }
 
 // NewPagesWidget creates a PagesWidget.
 func NewPagesWidget() *PagesWidget {
-	return &PagesWidget{
+	p := &PagesWidget{
 		list:      widget.List{List: layout.List{Axis: layout.Vertical}},
 		modToggle: map[string]*widget.Clickable{},
 	}
+	p.homeSearch.SingleLine = true
+	p.homeSearch.Submit = true
+	return p
 }
 
 // ---- shared drawing helpers (also used by drawers.go) ----
@@ -275,7 +280,16 @@ func (p *PagesWidget) Layout(gtx layout.Context, th *UITheme, route InternalRout
 		PaintFrostedAtmosphere(gtx.Ops, rect, false)
 		gtx.Constraints.Min = size
 		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return pgLabel(gtx, th, 52, "Cobalt", ColorWordmark)
+			gtx.Constraints.Min = image.Point{}
+			return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return pgLabel(gtx, th, 52, "Cobalt", ColorWordmark)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(24)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return p.layoutHomeSearch(gtx, th, size.X, cb)
+				}),
+			)
 		})
 	}
 
@@ -310,6 +324,69 @@ func (p *PagesWidget) Layout(gtx layout.Context, th *UITheme, route InternalRout
 			}
 			return items[i-1](gtx)
 		})
+	})
+}
+
+func (p *PagesWidget) layoutHomeSearch(gtx layout.Context, th *UITheme, viewportW int, cb PagesCallbacks) layout.Dimensions {
+	for {
+		ev, ok := p.homeSearch.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, ok := ev.(widget.SubmitEvent); ok {
+			query := strings.TrimSpace(p.homeSearch.Text())
+			p.homeSearch.SetText("")
+			p.homeSearch.SetCaret(0, 0)
+			gtx.Execute(key.FocusCmd{Tag: nil})
+			if query != "" && cb.OnNavigate != nil {
+				cb.OnNavigate(query)
+			}
+		}
+	}
+
+	padX := gtx.Dp(unit.Dp(32))
+	w := gtx.Dp(unit.Dp(460))
+	if avail := viewportW - 2*padX; avail < w {
+		w = avail
+	}
+	if w <= 0 {
+		return layout.Dimensions{}
+	}
+	h := gtx.Dp(unit.Dp(44))
+	rad := gtx.Dp(unit.Dp(12))
+	r := image.Rect(0, 0, w, h)
+
+	focused := gtx.Focused(&p.homeSearch)
+	FillRRect(gtx.Ops, r, rad, WithAlpha(ColorOmniboxBg, 0xD8))
+	borderCol := ColorOmniboxBorder
+	strokeW := float32(1)
+	iconCol := ColorTextMuted
+	if focused {
+		borderCol = ColorAccent
+		strokeW = 1.25
+		iconCol = ColorTextSecondary
+	}
+	StrokeRRect(gtx.Ops, r, rad, strokeW, borderCol)
+
+	gtx.Constraints = layout.Exact(image.Pt(w, h))
+	return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return LayoutIcon(gtx, IconSearch, 16, iconCol)
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min = image.Pt(gtx.Constraints.Max.X, 0)
+					e := material.Editor(th.Material, &p.homeSearch, "Search or enter URL...")
+					e.TextSize = unit.Sp(14)
+					e.Color = ColorTextPrimary
+					e.HintColor = ColorTextMuted
+					e.SelectionColor = ColorAccentSoft
+					return e.Layout(gtx)
+				})
+			}),
+		)
 	})
 }
 

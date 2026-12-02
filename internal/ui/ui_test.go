@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"gioui.org/io/input"
+	"gioui.org/io/key"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
@@ -233,8 +235,8 @@ func TestInitialState(t *testing.T) {
 	if s.ShouldShowFooter() {
 		t.Error("footer must be hidden by default")
 	}
-	if len(s.QuickTiles) != 0 {
-		t.Fatalf("want 0 pre-pinned quick tiles by default, got %d", len(s.QuickTiles))
+	if s.PinnedCount() != 0 {
+		t.Fatalf("want 0 pre-pinned tabs by default, got %d", s.PinnedCount())
 	}
 	if NewBrowserState(nil).CurrentTab().Page.URL != "cobalt://home" {
 		t.Error("nil cfg should default to home")
@@ -994,12 +996,18 @@ func TestVisualSpecAudit(t *testing.T) {
 	}
 	home := pages[start : start+end]
 	if got := strings.Count(home, "pgLabel("); got != 1 || !strings.Contains(home, `"Cobalt"`) {
-		t.Errorf("home must render exactly one label \"Cobalt\" (labels=%d)", got)
+		t.Errorf("home must render exactly one wordmark label \"Cobalt\" (labels=%d)", got)
 	}
-	for _, banned := range []string{"Search", "search", "Logo", "logo", "pgMetric", "Poison", "Telemetry", "DrawIcon", "LayoutIcon", "Editor"} {
+	if !strings.Contains(home, "layoutHomeSearch(") {
+		t.Error("home must render the frosted search/URL bar under \"Cobalt\"")
+	}
+	for _, banned := range []string{"Logo", "logo", "pgMetric", "Poison", "Telemetry", "pgSurface", "pgButton"} {
 		if strings.Contains(home, banned) {
-			t.Errorf("home page must be wordmark-only; found %q", banned)
+			t.Errorf("home page must stay clean (wordmark + search bar only); found %q", banned)
 		}
+	}
+	if !strings.Contains(pages, `"Search or enter URL..."`) {
+		t.Error("home search bar should show subtle placeholder \"Search or enter URL...\"")
 	}
 
 	sb := readSrc(t, "sidebar.go")
@@ -1044,73 +1052,111 @@ func TestPinUnpinAndPersistence(t *testing.T) {
 
 	s := NewBrowserState(config.Default())
 	s.PinsPath = pinsFile
-	if len(s.QuickTiles) != 0 {
-		t.Fatalf("expected 0 initial pins, got %d", len(s.QuickTiles))
+	if s.PinnedCount() != 0 {
+		t.Fatalf("expected 0 initial pins, got %d", s.PinnedCount())
 	}
 
-	// Internal / unsafe URLs must never be pinnable.
-	for _, bad := range []string{"cobalt://home", "cobalt://mods", "file:///etc/passwd", "javascript:alert(1)", ""} {
-		if s.PinSite(bad, "Bad", "") {
-			t.Fatalf("non-web URL %q must not be pinned", bad)
+	// Internal tabs (cobalt://home, cobalt://mods) must never be pinnable.
+	if s.TogglePinTab(0) {
+		t.Fatal("cobalt://home tab must not be pinnable")
+	}
+	s.NewTab("cobalt://mods")
+	if s.TogglePinTab(len(s.Tabs) - 1) {
+		t.Fatal("cobalt://mods tab must not be pinnable")
+	}
+	if s.PinnedCount() != 0 {
+		t.Fatalf("expected 0 pins after invalid attempts, got %d", s.PinnedCount())
+	}
+
+	// Pinning a web tab MOVES it (does not copy it) from unpinned list to pinned tile grid.
+	ghTab := s.NewTab("https://github.com/")
+	ghTab.Page.Title = "GitHub"
+	ghTab.Page.FaviconURL = "https://github.githubassets.com/favicons/favicon.png"
+	ghIdx := len(s.Tabs) - 1
+	totalBefore := len(s.Tabs)
+
+	if !s.TogglePinTab(ghIdx) || !ghTab.Pinned {
+		t.Fatal("expected TogglePinTab to pin GitHub tab")
+	}
+	if len(s.Tabs) != totalBefore {
+		t.Fatalf("pinning must MOVE tab, not duplicate it: len=%d want %d", len(s.Tabs), totalBefore)
+	}
+	if pinned := s.PinnedTabIndices(); len(pinned) != 1 || pinned[0] != ghIdx {
+		t.Fatalf("PinnedTabIndices=%v want [%d]", pinned, ghIdx)
+	}
+	for _, idx := range s.UnpinnedTabIndices() {
+		if idx == ghIdx {
+			t.Fatal("pinned tab must disappear from UnpinnedTabIndices")
 		}
 	}
-	if len(s.QuickTiles) != 0 {
-		t.Fatalf("expected 0 pins after invalid attempts, got %d", len(s.QuickTiles))
+
+	// Pin a second web tab (Hacker News).
+	hnTab := s.NewTab("https://news.ycombinator.com/")
+	hnTab.Page.Title = "Hacker News"
+	hnTab.Page.FaviconURL = "https://news.ycombinator.com/favicon.ico"
+	hnIdx := len(s.Tabs) - 1
+	if !s.TogglePinTab(hnIdx) || !hnTab.Pinned {
+		t.Fatal("expected TogglePinTab to pin HN tab")
+	}
+	if s.PinnedCount() != 2 {
+		t.Fatalf("expected 2 pinned tabs, got %d", s.PinnedCount())
 	}
 
-	// Pin a web site and verify trailing-slash normalization.
-	if !s.PinSite("https://github.com/", "GitHub", "https://github.githubassets.com/favicons/favicon.png") {
-		t.Fatal("expected PinSite to succeed")
-	}
-	if !s.IsPinned("https://github.com") || !s.IsPinned("https://GITHUB.COM/") {
-		t.Fatal("IsPinned should match canonicalized URL")
-	}
-	// Duplicate pin returns false and updates metadata.
-	if s.PinSite("https://github.com", "GitHub Home", "https://github.com/favicon.ico") {
-		t.Fatal("duplicate pin should return false")
-	}
-	if len(s.QuickTiles) != 1 || s.QuickTiles[0].Title != "GitHub Home" || s.QuickTiles[0].FaviconURL != "https://github.com/favicon.ico" {
-		t.Fatalf("unexpected tile after update: %+v", s.QuickTiles)
-	}
-
-	// Pin a web tab via TogglePinTab.
-	tab := s.NewTab("https://news.ycombinator.com/")
-	tab.Page.Title = "Hacker News"
-	tab.Page.FaviconURL = "https://news.ycombinator.com/favicon.ico"
-	if !s.TogglePinTab(len(s.Tabs) - 1) {
-		t.Fatal("expected TogglePinTab to pin HN")
-	}
-	if len(s.QuickTiles) != 2 {
-		t.Fatalf("expected 2 pins, got %d", len(s.QuickTiles))
-	}
-
-	// Verify JSON persisted to isolated temp path and reloads into a fresh state.
+	// Verify JSON persisted to isolated temp path and restores as Pinned: true tabs on startup.
 	s2 := NewBrowserState(config.Default())
 	if err := s2.LoadPins(pinsFile); err != nil {
 		t.Fatalf("LoadPins error: %v", err)
 	}
-	if len(s2.QuickTiles) != 2 || s2.QuickTiles[0].URL != "https://github.com/" || s2.QuickTiles[1].URL != "https://news.ycombinator.com/" {
-		t.Fatalf("reloaded pins mismatch: %+v", s2.QuickTiles)
+	if s2.PinnedCount() != 2 {
+		t.Fatalf("expected 2 restored pinned tabs, got %d", s2.PinnedCount())
+	}
+	// Initial home tab stays active and unpinned.
+	if s2.CurrentTab().Page.URL != "cobalt://home" || s2.CurrentTab().Pinned {
+		t.Fatalf("startup active tab should remain unpinned home, got %+v", s2.CurrentTab())
+	}
+	pIdx := s2.PinnedTabIndices()
+	if s2.Tabs[pIdx[0]].Page.URL != "https://github.com/" || s2.Tabs[pIdx[1]].Page.URL != "https://news.ycombinator.com/" {
+		t.Fatalf("reloaded pinned tabs mismatch: %q, %q", s2.Tabs[pIdx[0]].Page.URL, s2.Tabs[pIdx[1]].Page.URL)
+	}
+	// Selecting a pinned tile activates THAT exact tab.
+	if !s2.SelectTab(pIdx[0]) || s2.CurrentTab() != s2.Tabs[pIdx[0]] {
+		t.Fatal("selecting pinned tile must activate that tab")
 	}
 
-	// Unpin via TogglePinTab and UnpinAt.
-	if s.TogglePinTab(len(s.Tabs) - 1) {
-		t.Fatal("second TogglePinTab should unpin")
+	// Unpin moves tab right back into the vertical unpinned tab list.
+	if s.TogglePinTab(hnIdx) || hnTab.Pinned {
+		t.Fatal("second TogglePinTab should unpin HN tab")
 	}
-	if len(s.QuickTiles) != 1 {
-		t.Fatalf("expected 1 pin left, got %d", len(s.QuickTiles))
+	if s.PinnedCount() != 1 {
+		t.Fatalf("expected 1 pin left, got %d", s.PinnedCount())
 	}
-	if !s.UnpinAt(0) || len(s.QuickTiles) != 0 {
-		t.Fatalf("expected 0 pins after UnpinAt(0), got %d", len(s.QuickTiles))
+	foundUnpinned := false
+	for _, idx := range s.UnpinnedTabIndices() {
+		if idx == hnIdx {
+			foundUnpinned = true
+		}
+	}
+	if !foundUnpinned {
+		t.Fatal("unpinned tab must reappear in UnpinnedTabIndices")
+	}
+	if !s.UnpinTab(ghIdx) || s.PinnedCount() != 0 {
+		t.Fatalf("expected 0 pins after UnpinTab, got %d", s.PinnedCount())
 	}
 
-	// Missing pins file loads cleanly with empty QuickTiles.
+	// All-tabs-pinned safety: pinning the sole web tab leaves it active cleanly.
+	sOnly := NewBrowserState(config.Default())
+	sOnly.NavigateActive("https://go.dev/")
+	if !sOnly.TogglePinTab(0) || len(sOnly.UnpinnedTabIndices()) != 0 || sOnly.CurrentTab().Page.URL != "https://go.dev/" {
+		t.Fatal("all-tabs-pinned state should remain valid and active")
+	}
+
+	// Missing pins file loads cleanly with zero pinned tabs.
 	s3 := NewBrowserState(config.Default())
 	if err := s3.LoadPins(filepath.Join(tmpDir, "does-not-exist.json")); err != nil {
 		t.Fatalf("missing pins file should not error: %v", err)
 	}
-	if len(s3.QuickTiles) != 0 {
-		t.Fatalf("expected empty pins on missing file, got %d", len(s3.QuickTiles))
+	if s3.PinnedCount() != 0 {
+		t.Fatalf("expected 0 pins on missing file, got %d", s3.PinnedCount())
 	}
 
 	// Tampered pins file with disallowed schemes must filter them out.
@@ -1121,8 +1167,9 @@ func TestPinUnpinAndPersistence(t *testing.T) {
 	if err := s3.LoadPins(tampered); err != nil {
 		t.Fatalf("LoadPins tampered: %v", err)
 	}
-	if len(s3.QuickTiles) != 1 || s3.QuickTiles[0].URL != "https://go.dev/" || s3.QuickTiles[0].FaviconURL != "https://go.dev/favicon.ico" {
-		t.Fatalf("tampered pins not sanitized: %+v", s3.QuickTiles)
+	tp := s3.PinnedTabIndices()
+	if len(tp) != 1 || s3.Tabs[tp[0]].Page.URL != "https://go.dev/" || s3.Tabs[tp[0]].Page.FaviconURL != "https://go.dev/favicon.ico" {
+		t.Fatalf("tampered pins not sanitized: %+v", tp)
 	}
 }
 
@@ -1441,11 +1488,235 @@ func TestFaviconFetchFallbackAndLayoutRender(t *testing.T) {
 		t.Fatal("non-web favicon URL triggered network fetch")
 	}
 
-	// Render frames with both zero pins and with a pinned site + real decoded favicon.
+	// Render frames with both zero pins and with a pinned tab + real decoded favicon.
 	frames(t, a, 2, 1280, 840, unitMetric)
 	tab := a.State().NewTab("https://hn.test/news")
 	tab.Page.Title = "Hacker News"
 	tab.Page.FaviconURL = "https://hn.test/y18.svg"
-	a.State().PinSite("https://hn.test/news", "Hacker News", "https://hn.test/y18.svg")
+	a.State().TogglePinTab(len(a.State().Tabs) - 1)
 	frames(t, a, 2, 1280, 840, unitMetric)
+}
+
+// ---------------------------------------------------------------------------
+// 13. Omnibox DisplayHost, Focus/Blur UX, Home Search Bar, Meta-Refresh
+// ---------------------------------------------------------------------------
+
+func TestDisplayHostAndEditableOmnibox(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantDisp string
+		wantEdit string
+	}{
+		{"", "", ""},
+		{"cobalt://home", "", ""},
+		{"about:home", "", ""},
+		{"about:blank", "", ""},
+		{"cobalt://newtab", "", ""},
+		{"cobalt://mods", "mods", "cobalt://mods"},
+		{"cobalt://poison", "poison", "cobalt://poison"},
+		{"cobalt://about", "about", "cobalt://about"},
+		{"cobalt://custom-mod", "custom-mod", "cobalt://custom-mod"},
+		{"https://www.github.com/cinderflaer/cobalt/pulls?foo=1", "github.com", "https://www.github.com/cinderflaer/cobalt/pulls?foo=1"},
+		{"https://news.ycombinator.com/item?id=123", "news.ycombinator.com", "https://news.ycombinator.com/item?id=123"},
+		{"http://localhost:8080/foo", "localhost:8080", "http://localhost:8080/foo"},
+		{"http://127.0.0.1:3000/bar", "127.0.0.1:3000", "http://127.0.0.1:3000/bar"},
+		{"https://example.com:443/x", "example.com", "https://example.com:443/x"},
+		{"http://example.com:80/x", "example.com", "http://example.com:80/x"},
+		{"https://example.com:8443/x", "example.com:8443", "https://example.com:8443/x"},
+		{"http://[::1]:8080/x", "[::1]:8080", "http://[::1]:8080/x"},
+		{"https://WWW.Wikipedia.ORG/wiki/Go", "wikipedia.org", "https://WWW.Wikipedia.ORG/wiki/Go"},
+	}
+	for _, c := range cases {
+		if got := DisplayHost(c.raw); got != c.wantDisp {
+			t.Errorf("DisplayHost(%q) = %q, want %q", c.raw, got, c.wantDisp)
+		}
+		if got := EditableOmniboxURL(c.raw); got != c.wantEdit {
+			t.Errorf("EditableOmniboxURL(%q) = %q, want %q", c.raw, got, c.wantEdit)
+		}
+	}
+}
+
+func runRouterFrame(a *BrowserApp, r *input.Router, ops *op.Ops) {
+	ops.Reset()
+	gtx := layout.Context{
+		Ops:         ops,
+		Source:      r.Source(),
+		Metric:      unitMetric,
+		Constraints: layout.Exact(image.Pt(1280, 800)),
+		Now:         time.Now(),
+	}
+	a.LayoutFrame(gtx)
+	r.Frame(ops)
+}
+
+func TestOmniboxFocusBlurAndSubmit(t *testing.T) {
+	a, n, _, _ := newTestApp(t)
+	n.pages["https://www.github.com/cinderflaer/cobalt/pulls?foo=1"] = &types.FetchResponse{
+		URL: "https://www.github.com/cinderflaer/cobalt/pulls?foo=1", StatusCode: 200, Body: []byte("<html>gh</html>"),
+	}
+	n.pages["https://news.ycombinator.com/news"] = &types.FetchResponse{
+		URL: "https://news.ycombinator.com/news", StatusCode: 200, Body: []byte("<html>hn</html>"),
+	}
+
+	var r input.Router
+	var ops op.Ops
+
+	// 1. Initial cobalt://home shows empty text (placeholder "Search or URL").
+	runRouterFrame(a, &r, &ops)
+	if got := a.sidebar.omnibox.Text(); got != "" {
+		t.Fatalf("home omnibox should be empty (placeholder only), got %q", got)
+	}
+
+	// 2. Navigate to GitHub URL -> unfocused omnibox shows ONLY "github.com".
+	a.Navigate("https://www.github.com/cinderflaer/cobalt/pulls?foo=1")
+	waitFor(t, a, func() bool { return !a.State().CurrentTab().Page.Loading })
+	runRouterFrame(a, &r, &ops)
+	if got := a.sidebar.omnibox.Text(); got != "github.com" {
+		t.Fatalf("unfocused omnibox = %q, want %q", got, "github.com")
+	}
+
+	// 3. Focus via Ctrl+L (FocusOmniboxPending) -> populates full URL and selects all.
+	a.State().FocusOmniboxPending = true
+	runRouterFrame(a, &r, &ops)
+	runRouterFrame(a, &r, &ops)
+	fullURL := "https://www.github.com/cinderflaer/cobalt/pulls?foo=1"
+	if got := a.sidebar.omnibox.Text(); got != fullURL {
+		t.Fatalf("focused omnibox = %q, want %q", got, fullURL)
+	}
+	if selStart, selEnd := a.sidebar.omnibox.Selection(); selStart != 0 || selEnd != len(fullURL) {
+		t.Fatalf("focused omnibox selection = (%d,%d), want (0,%d)", selStart, selEnd, len(fullURL))
+	}
+
+	// 4. SyncOmnibox while focused must NOT clobber user's text.
+	a.sidebar.SyncOmnibox("https://other.test/path")
+	if got := a.sidebar.omnibox.Text(); got != fullURL {
+		t.Fatalf("SyncOmnibox clobbered focused omnibox: got %q", got)
+	}
+
+	// 5. Blur -> immediately switches back to DisplayHost ("github.com").
+	r.Source().Execute(key.FocusCmd{Tag: nil})
+	runRouterFrame(a, &r, &ops)
+	runRouterFrame(a, &r, &ops)
+	if got := a.sidebar.omnibox.Text(); got != "github.com" {
+		t.Fatalf("blurred omnibox = %q, want %q", got, "github.com")
+	}
+
+	// 6. Focus via router (simulating click) -> expands to full URL with all text selected, then type & submit Enter.
+	r.Source().Execute(key.FocusCmd{Tag: &a.sidebar.omnibox})
+	runRouterFrame(a, &r, &ops)
+	runRouterFrame(a, &r, &ops)
+	if got := a.sidebar.omnibox.Text(); got != fullURL {
+		t.Fatalf("click-focused omnibox = %q, want %q", got, fullURL)
+	}
+	if selStart, selEnd := a.sidebar.omnibox.Selection(); selStart != 0 || selEnd != len(fullURL) {
+		t.Fatalf("click-focused omnibox selection = (%d,%d), want (0,%d)", selStart, selEnd, len(fullURL))
+	}
+	a.sidebar.omnibox.Insert("news.ycombinator.com/news")
+	r.Queue(key.Event{Name: key.NameReturn, State: key.Press})
+	runRouterFrame(a, &r, &ops)
+	if a.State().CurrentTab().Page.URL != "https://news.ycombinator.com/news" {
+		t.Fatalf("omnibox submit did not navigate, url=%q", a.State().CurrentTab().Page.URL)
+	}
+	if got := a.sidebar.omnibox.Text(); got != "news.ycombinator.com" {
+		t.Fatalf("post-submit omnibox = %q, want %q", got, "news.ycombinator.com")
+	}
+}
+
+func TestHomeSearchBarSubmit(t *testing.T) {
+	a, n, _, _ := newTestApp(t)
+	searchDest := NormalizeInput("cobalt browser", a.State().SearchURL)
+	n.pages[searchDest] = &types.FetchResponse{URL: searchDest, StatusCode: 200, Body: []byte("<html>results</html>")}
+
+	var r input.Router
+	var ops op.Ops
+
+	runRouterFrame(a, &r, &ops)
+	// Focus home search bar, type a query, and press Enter.
+	r.Source().Execute(key.FocusCmd{Tag: &a.pages.homeSearch})
+	runRouterFrame(a, &r, &ops)
+	r.Queue(
+		key.EditEvent{Text: "cobalt browser"},
+		key.Event{Name: key.NameReturn, State: key.Press},
+	)
+	runRouterFrame(a, &r, &ops)
+
+	if got := a.State().CurrentTab().Page.URL; got != searchDest {
+		t.Fatalf("home search submit url = %q, want %q", got, searchDest)
+	}
+	if got := a.pages.homeSearch.Text(); got != "" {
+		t.Fatalf("home search bar should clear after submit, got %q", got)
+	}
+}
+
+func TestExtractMetaRefreshURLAndAsyncPipeline(t *testing.T) {
+	// 1. Direct helper tests.
+	ddgHTML := []byte(`<html><head><meta name="referrer" content="origin"><meta http-equiv="refresh" content="0; url=https://www.youtube.com/watch?v=abc&amp;t=10"></head><body></body></html>`)
+	if got := extractMetaRefreshURL(ddgHTML, "https://duckduckgo.com/l/?uddg=x"); got != "https://www.youtube.com/watch?v=abc&t=10" {
+		t.Fatalf("DDG meta refresh = %q", got)
+	}
+	quotedHTML := []byte(`<meta HTTP-EQUIV="Refresh" CONTENT="0; URL='https://example.com/dest'">`)
+	if got := extractMetaRefreshURL(quotedHTML, "https://bounce.test/"); got != "https://example.com/dest" {
+		t.Fatalf("quoted meta refresh = %q", got)
+	}
+	relHTML := []byte(`<meta http-equiv="refresh" content="1; url=/next/page">`)
+	if got := extractMetaRefreshURL(relHTML, "https://site.test/start"); got != "https://site.test/next/page" {
+		t.Fatalf("relative meta refresh = %q", got)
+	}
+	// Unsafe schemes & periodic reloads MUST be blocked/ignored.
+	for _, blocked := range []string{
+		`<meta http-equiv="refresh" content="0; url=cobalt://poison">`,
+		`<meta http-equiv="refresh" content="0; url=file:///etc/passwd">`,
+		`<meta http-equiv="refresh" content="0; url=javascript:alert(1)">`,
+		`<meta http-equiv="refresh" content="0; url=data:text/html,hi">`,
+		`<meta http-equiv="refresh" content="300; url=https://example.com/slow">`,
+		`<meta http-equiv="refresh" content="0">`,
+	} {
+		if got := extractMetaRefreshURL([]byte(blocked), "https://evil.test/"); got != "" {
+			t.Errorf("blocked/ignored meta refresh %q unexpectedly returned %q", blocked, got)
+		}
+	}
+
+	// 2. Async load follows safe https meta-refresh redirect and updates tab URL.
+	a, n, _, _ := newTestApp(t)
+	n.pages["https://duckduckgo.com/l/?uddg=dest"] = &types.FetchResponse{
+		URL: "https://duckduckgo.com/l/?uddg=dest", StatusCode: 200,
+		Body: []byte(`<html><head><meta http-equiv="refresh" content="0; url=https://dest.test/video?v=1&amp;t=5"></head></html>`),
+	}
+	n.pages["https://dest.test/video?v=1&t=5"] = &types.FetchResponse{
+		URL: "https://dest.test/video?v=1&t=5", StatusCode: 200,
+		Body: []byte(`<html><body>FINAL DEST</body></html>`),
+	}
+	n.pages["https://evil.test/bounce"] = &types.FetchResponse{
+		URL: "https://evil.test/bounce", StatusCode: 200,
+		Body: []byte(`<html><head><meta http-equiv="refresh" content="0; url=cobalt://poison"></head><body>STAY</body></html>`),
+	}
+	n.pages["https://hop.test/0"] = &types.FetchResponse{URL: "https://hop.test/0", StatusCode: 200, Body: []byte(`<meta http-equiv="refresh" content="0; url=https://hop.test/1">`)}
+	n.pages["https://hop.test/1"] = &types.FetchResponse{URL: "https://hop.test/1", StatusCode: 200, Body: []byte(`<meta http-equiv="refresh" content="0; url=https://hop.test/2">`)}
+	n.pages["https://hop.test/2"] = &types.FetchResponse{URL: "https://hop.test/2", StatusCode: 200, Body: []byte(`<meta http-equiv="refresh" content="0; url=https://hop.test/3">`)}
+	n.pages["https://hop.test/3"] = &types.FetchResponse{URL: "https://hop.test/3", StatusCode: 200, Body: []byte(`<meta http-equiv="refresh" content="0; url=https://hop.test/4">HOP3`)}
+	n.pages["https://hop.test/4"] = &types.FetchResponse{URL: "https://hop.test/4", StatusCode: 200, Body: []byte(`HOP4`)}
+
+	a.Navigate("https://duckduckgo.com/l/?uddg=dest")
+	tab := a.State().CurrentTab()
+	waitFor(t, a, func() bool { return !tab.Page.Loading && len(tab.Page.DisplayList.Commands) > 0 })
+	if tab.Page.URL != "https://dest.test/video?v=1&t=5" {
+		t.Fatalf("tab URL after meta-refresh = %q, want destination", tab.Page.URL)
+	}
+	if !strings.Contains(tab.Page.DisplayList.Commands[0].Text, "FINAL DEST") {
+		t.Fatalf("expected final destination HTML, got %q", tab.Page.DisplayList.Commands[0].Text)
+	}
+
+	// 3. Async load blocks meta-refresh redirect to cobalt://poison.
+	a.Navigate("https://evil.test/bounce")
+	waitFor(t, a, func() bool { return !tab.Page.Loading && strings.Contains(string(tab.RawHTML), "STAY") })
+	if tab.Page.URL != "https://evil.test/bounce" {
+		t.Fatalf("malicious meta-refresh escaped to %q", tab.Page.URL)
+	}
+
+	// 4. Redirect hop cap (max 3 hops).
+	a.Navigate("https://hop.test/0")
+	waitFor(t, a, func() bool { return !tab.Page.Loading && strings.Contains(string(tab.RawHTML), "HOP3") })
+	if tab.Page.URL != "https://hop.test/3" {
+		t.Fatalf("hop cap failed: landed at %q, want https://hop.test/3", tab.Page.URL)
+	}
 }

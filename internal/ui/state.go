@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -74,6 +75,67 @@ func RouteDefaultTitle(route InternalRoute) string {
 	default:
 		return "New Tab"
 	}
+}
+
+// DisplayHost returns the concise website domain (or short internal route name) shown in
+// the sidebar omnibox when unfocused:
+//   - cobalt://home (or empty): "" (renders clean placeholder)
+//   - other cobalt://<route>: short route name (e.g. "mods", "poison", "about")
+//   - http(s) URLs: lowercase hostname with leading "www." stripped, preserving non-default ports
+func DisplayHost(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	switch ParseInternalRoute(trimmed) {
+	case RouteHome:
+		return ""
+	case RoutePoison:
+		return "poison"
+	case RouteMods:
+		return "mods"
+	case RouteAbout:
+		return "about"
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "cobalt" {
+		if h := strings.ToLower(strings.TrimSpace(u.Host)); h != "" {
+			return h
+		}
+		return strings.TrimLeft(strings.ToLower(strings.TrimSpace(u.Path)), "/")
+	}
+	if scheme == "http" || scheme == "https" {
+		host := strings.ToLower(u.Hostname())
+		if host == "" {
+			return trimmed
+		}
+		if strings.HasPrefix(host, "www.") && strings.Count(host, ".") >= 2 {
+			host = strings.TrimPrefix(host, "www.")
+		}
+		port := u.Port()
+		if port != "" && !(scheme == "http" && port == "80") && !(scheme == "https" && port == "443") {
+			return net.JoinHostPort(host, port)
+		}
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return trimmed
+}
+
+// EditableOmniboxURL returns the full editable URL populated when the omnibox gains focus.
+// For cobalt://home it returns "" so the user can type immediately without clearing text.
+func EditableOmniboxURL(rawURL string) string {
+	if ParseInternalRoute(rawURL) == RouteHome {
+		return ""
+	}
+	return strings.TrimSpace(rawURL)
 }
 
 // NormalizeInput converts raw omnibox input into a navigable URL.
@@ -170,7 +232,7 @@ const (
 
 const maxPinnedSites = 12
 
-// QuickTile defines one user-pinned site in the sidebar's compact icon-only tile grid.
+// QuickTile is the JSON persistence record for one pinned tab in ~/.config/cobalt/pins.json.
 type QuickTile struct {
 	URL        string `json:"url"`
 	Title      string `json:"title"`
@@ -188,6 +250,7 @@ func DefaultPinsPath() string {
 // Tab holds a single browser tab's navigation history, page state, and active load tracking.
 type Tab struct {
 	ID           int
+	Pinned       bool
 	Page         types.PageState
 	History      []string
 	HistoryIndex int
@@ -319,7 +382,6 @@ type BrowserState struct {
 	SidebarOpen         bool
 	FooterHover         bool
 	ActiveDrawer        DrawerKind
-	QuickTiles          []QuickTile
 	PinsPath            string
 	FocusOmniboxPending bool
 	OmniboxNeedsSync    bool
@@ -329,7 +391,7 @@ type BrowserState struct {
 }
 
 // NewBrowserState creates a fresh browser state with one initial tab open to cfg.UI.HomeURL.
-// QuickTiles (pinned sites) always starts empty by default — nothing is pre-pinned.
+// Nothing is pre-pinned by default; saved pins are restored via LoadPins.
 func NewBrowserState(cfg *config.Config) *BrowserState {
 	home := config.DefaultHomeURL
 	search := config.DefaultSearchURL
@@ -345,7 +407,6 @@ func NewBrowserState(cfg *config.Config) *BrowserState {
 		HomeURL:     home,
 		SearchURL:   search,
 		SidebarOpen: true,
-		QuickTiles:  nil,
 		NextTabID:   1,
 	}
 	s.NewTab(home)
@@ -366,148 +427,87 @@ func canonicalPinKey(rawURL string) string {
 	return u.String()
 }
 
-func (s *BrowserState) persistPinsIfConfigured() {
+// PersistPins writes current pinned tabs to PinsPath if configured.
+func (s *BrowserState) PersistPins() {
 	if s.PinsPath != "" {
 		_ = s.SavePins(s.PinsPath)
 	}
 }
 
-// IsPinned reports whether rawURL is currently pinned in QuickTiles.
-func (s *BrowserState) IsPinned(rawURL string) bool {
-	if !IsWebURL(rawURL) {
-		return false
-	}
-	key := canonicalPinKey(rawURL)
-	for _, tile := range s.QuickTiles {
-		if canonicalPinKey(tile.URL) == key {
-			return true
+// PinnedTabIndices returns the indices in Tabs of all pinned tabs, in order.
+func (s *BrowserState) PinnedTabIndices() []int {
+	var out []int
+	for i, tab := range s.Tabs {
+		if tab != nil && tab.Pinned {
+			out = append(out, i)
 		}
 	}
-	return false
+	return out
 }
 
-// PinSite pins a web URL (http/https only) into QuickTiles.
-// Returns true if a new pin was added, false if invalid, already pinned, or at capacity.
-func (s *BrowserState) PinSite(rawURL, title, faviconURL string) bool {
-	rawURL = strings.TrimSpace(rawURL)
-	if !IsWebURL(rawURL) {
-		return false
-	}
-	key := canonicalPinKey(rawURL)
-	title = strings.TrimSpace(title)
-	faviconURL = strings.TrimSpace(faviconURL)
-	if !IsWebURL(faviconURL) {
-		faviconURL = OriginFaviconURL(rawURL)
-	}
-	for i := range s.QuickTiles {
-		if canonicalPinKey(s.QuickTiles[i].URL) == key {
-			if title != "" {
-				s.QuickTiles[i].Title = title
-			}
-			if faviconURL != "" {
-				s.QuickTiles[i].FaviconURL = faviconURL
-			}
-			s.persistPinsIfConfigured()
-			return false
+// UnpinnedTabIndices returns the indices in Tabs of all unpinned tabs, in order.
+func (s *BrowserState) UnpinnedTabIndices() []int {
+	var out []int
+	for i, tab := range s.Tabs {
+		if tab != nil && !tab.Pinned {
+			out = append(out, i)
 		}
 	}
-	if len(s.QuickTiles) >= maxPinnedSites {
-		return false
-	}
-	if title == "" {
-		if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
-			title = u.Host
-		} else {
-			title = rawURL
+	return out
+}
+
+// PinnedCount reports the number of currently pinned tabs.
+func (s *BrowserState) PinnedCount() int {
+	n := 0
+	for _, tab := range s.Tabs {
+		if tab != nil && tab.Pinned {
+			n++
 		}
 	}
-	s.QuickTiles = append(s.QuickTiles, QuickTile{
-		URL:        rawURL,
-		Title:      title,
-		FaviconURL: faviconURL,
-	})
-	s.persistPinsIfConfigured()
-	return true
+	return n
 }
 
-// UnpinSite removes rawURL from QuickTiles if present.
-func (s *BrowserState) UnpinSite(rawURL string) bool {
-	key := canonicalPinKey(rawURL)
-	for i := range s.QuickTiles {
-		if canonicalPinKey(s.QuickTiles[i].URL) == key {
-			return s.UnpinAt(i)
-		}
-	}
-	return false
-}
-
-// UnpinAt removes the pinned site at index if valid.
-func (s *BrowserState) UnpinAt(index int) bool {
-	if index < 0 || index >= len(s.QuickTiles) {
-		return false
-	}
-	s.QuickTiles = append(s.QuickTiles[:index], s.QuickTiles[index+1:]...)
-	if len(s.QuickTiles) == 0 {
-		s.QuickTiles = nil
-	}
-	s.persistPinsIfConfigured()
-	return true
-}
-
-// TogglePinSite pins rawURL if not pinned, or unpins it if already pinned.
-// Returns true if the site is pinned after the toggle.
-func (s *BrowserState) TogglePinSite(rawURL, title, faviconURL string) bool {
-	if !IsWebURL(rawURL) {
-		return false
-	}
-	if s.IsPinned(rawURL) {
-		s.UnpinSite(rawURL)
-		return false
-	}
-	return s.PinSite(rawURL, title, faviconURL)
-}
-
-// TogglePinTab pins or unpins the web tab at index.
+// TogglePinTab moves the tab at index between the vertical tab list and the pinned tile grid.
+// Returns true if the tab is pinned after the toggle.
 func (s *BrowserState) TogglePinTab(index int) bool {
 	if index < 0 || index >= len(s.Tabs) {
 		return false
 	}
 	tab := s.Tabs[index]
-	if tab == nil || !IsWebURL(tab.Page.URL) {
+	if tab == nil {
 		return false
 	}
-	return s.TogglePinSite(tab.Page.URL, tab.DisplayTitle(), tab.Page.FaviconURL)
+	if tab.Pinned {
+		tab.Pinned = false
+		s.PersistPins()
+		return false
+	}
+	if !IsWebURL(tab.Page.URL) || s.PinnedCount() >= maxPinnedSites {
+		return false
+	}
+	tab.Pinned = true
+	if !IsWebURL(tab.Page.FaviconURL) {
+		tab.Page.FaviconURL = OriginFaviconURL(tab.Page.URL)
+	}
+	s.PersistPins()
+	return true
 }
 
-// UpdatePinnedMetadata refreshes a pinned site's title or favicon URL once a page finishes loading.
-func (s *BrowserState) UpdatePinnedMetadata(rawURL, title, faviconURL string) {
-	if !IsWebURL(rawURL) {
-		return
+// UnpinTab moves the pinned tab at index back into the vertical tab list.
+func (s *BrowserState) UnpinTab(index int) bool {
+	if index < 0 || index >= len(s.Tabs) {
+		return false
 	}
-	key := canonicalPinKey(rawURL)
-	title = strings.TrimSpace(title)
-	faviconURL = strings.TrimSpace(faviconURL)
-	for i := range s.QuickTiles {
-		if canonicalPinKey(s.QuickTiles[i].URL) != key {
-			continue
-		}
-		changed := false
-		if title != "" && s.QuickTiles[i].Title != title {
-			s.QuickTiles[i].Title = title
-			changed = true
-		}
-		if IsWebURL(faviconURL) && s.QuickTiles[i].FaviconURL != faviconURL {
-			s.QuickTiles[i].FaviconURL = faviconURL
-			changed = true
-		}
-		if changed {
-			s.persistPinsIfConfigured()
-		}
-		return
+	tab := s.Tabs[index]
+	if tab == nil || !tab.Pinned {
+		return false
 	}
+	tab.Pinned = false
+	s.PersistPins()
+	return true
 }
 
-// LoadPins reads user-pinned sites from path (a missing file leaves QuickTiles empty with nil error).
+// LoadPins restores saved pinned tabs from path as Pinned: true tabs (missing file leaves zero pins).
 func (s *BrowserState) LoadPins(path string) error {
 	if path == "" {
 		return nil
@@ -515,7 +515,6 @@ func (s *BrowserState) LoadPins(path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			s.QuickTiles = nil
 			return nil
 		}
 		return err
@@ -524,7 +523,22 @@ func (s *BrowserState) LoadPins(path string) error {
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		return err
 	}
-	cleaned := make([]QuickTile, 0, len(loaded))
+
+	var activePtr *Tab
+	if s.ActiveTab >= 0 && s.ActiveTab < len(s.Tabs) {
+		activePtr = s.Tabs[s.ActiveTab]
+	}
+
+	unpinned := make([]*Tab, 0, len(s.Tabs))
+	for _, tab := range s.Tabs {
+		if tab != nil && !tab.Pinned {
+			unpinned = append(unpinned, tab)
+		} else if tab != nil {
+			tab.CancelActiveLoad()
+		}
+	}
+
+	restored := make([]*Tab, 0, len(loaded))
 	seen := make(map[string]struct{}, len(loaded))
 	for _, tile := range loaded {
 		tile.URL = strings.TrimSpace(tile.URL)
@@ -536,25 +550,54 @@ func (s *BrowserState) LoadPins(path string) error {
 			continue
 		}
 		seen[key] = struct{}{}
-		tile.Title = strings.TrimSpace(tile.Title)
-		tile.FaviconURL = strings.TrimSpace(tile.FaviconURL)
-		if !IsWebURL(tile.FaviconURL) {
-			tile.FaviconURL = OriginFaviconURL(tile.URL)
+		title := strings.TrimSpace(tile.Title)
+		if title == "" {
+			title = DisplayHost(tile.URL)
 		}
-		cleaned = append(cleaned, tile)
-		if len(cleaned) >= maxPinnedSites {
+		fav := strings.TrimSpace(tile.FaviconURL)
+		if !IsWebURL(fav) {
+			fav = OriginFaviconURL(tile.URL)
+		}
+		tab := &Tab{
+			ID:     s.NextTabID,
+			Pinned: true,
+			Page: types.PageState{
+				URL:        tile.URL,
+				Title:      title,
+				FaviconURL: fav,
+				FormValues: make(map[string]string),
+			},
+			History:      []string{tile.URL},
+			HistoryIndex: 0,
+			BaseURL:      tile.URL,
+			CSSCache:     make(map[string][]byte),
+		}
+		s.NextTabID++
+		restored = append(restored, tab)
+		if len(restored) >= maxPinnedSites {
 			break
 		}
 	}
-	if len(cleaned) == 0 {
-		s.QuickTiles = nil
-	} else {
-		s.QuickTiles = cleaned
+
+	s.Tabs = append(restored, unpinned...)
+	if len(s.Tabs) == 0 {
+		s.NewTab(s.HomeURL)
+		return nil
 	}
+	s.ActiveTab = 0
+	if activePtr != nil {
+		for i, tab := range s.Tabs {
+			if tab == activePtr {
+				s.ActiveTab = i
+				break
+			}
+		}
+	}
+	s.OmniboxNeedsSync = true
 	return nil
 }
 
-// SavePins writes user-pinned sites as indented JSON to path.
+// SavePins writes all pinned web tabs as indented JSON to path.
 func (s *BrowserState) SavePins(path string) error {
 	if path == "" {
 		return nil
@@ -562,9 +605,20 @@ func (s *BrowserState) SavePins(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tiles := s.QuickTiles
-	if tiles == nil {
-		tiles = []QuickTile{}
+	tiles := make([]QuickTile, 0, s.PinnedCount())
+	for _, tab := range s.Tabs {
+		if tab == nil || !tab.Pinned || !IsWebURL(tab.Page.URL) {
+			continue
+		}
+		fav := strings.TrimSpace(tab.Page.FaviconURL)
+		if !IsWebURL(fav) {
+			fav = OriginFaviconURL(tab.Page.URL)
+		}
+		tiles = append(tiles, QuickTile{
+			URL:        tab.Page.URL,
+			Title:      tab.DisplayTitle(),
+			FaviconURL: fav,
+		})
 	}
 	data, err := json.MarshalIndent(tiles, "", "  ")
 	if err != nil {
@@ -641,10 +695,14 @@ func (s *BrowserState) CloseTab(index int) bool {
 	if index < 0 || index >= len(s.Tabs) {
 		return false
 	}
+	wasPinned := s.Tabs[index].Pinned
 	s.Tabs[index].CancelActiveLoad()
 	s.Tabs = append(s.Tabs[:index], s.Tabs[index+1:]...)
 	if len(s.Tabs) == 0 {
 		s.NewTab(s.HomeURL)
+		if wasPinned {
+			s.PersistPins()
+		}
 		return true
 	}
 	if s.ActiveTab >= len(s.Tabs) {
@@ -653,6 +711,9 @@ func (s *BrowserState) CloseTab(index int) bool {
 		s.ActiveTab--
 	}
 	s.OmniboxNeedsSync = true
+	if wasPinned {
+		s.PersistPins()
+	}
 	return true
 }
 

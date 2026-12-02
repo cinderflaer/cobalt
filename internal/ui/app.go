@@ -1,11 +1,13 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 	"gioui.org/unit"
 	"github.com/cinderflaer/cobalt/internal/config"
 	"github.com/cinderflaer/cobalt/internal/types"
+	"golang.org/x/net/html"
 )
 
 // Optional deep-access ModManager interfaces (structural typing, zero edits to internal/types).
@@ -118,14 +121,16 @@ func (a *BrowserApp) ImageCache() *ImageCache {
 	return a.imgCache
 }
 
-// SetPinsPath configures the JSON file used to persist user-pinned sites and loads any existing pins.
+// SetPinsPath configures the JSON file used to persist user-pinned tabs and loads any existing pins.
 func (a *BrowserApp) SetPinsPath(path string) error {
 	a.state.PinsPath = path
 	if err := a.state.LoadPins(path); err != nil {
 		return err
 	}
-	for _, tile := range a.state.QuickTiles {
-		a.prefetchFavicon(tile.FaviconURL, tile.URL)
+	for _, tab := range a.state.Tabs {
+		if tab != nil && tab.Pinned {
+			a.prefetchFavicon(tab.Page.FaviconURL, tab.Page.URL)
+		}
 	}
 	return nil
 }
@@ -272,6 +277,9 @@ func (a *BrowserApp) applyEvent(ev uiEvent) {
 	if ev.finalURL != "" {
 		tab.Page.URL = ev.finalURL
 		tab.BaseURL = ev.finalURL
+		if !ev.isRelayout && tab.HistoryIndex >= 0 && tab.HistoryIndex < len(tab.History) {
+			tab.History[tab.HistoryIndex] = ev.finalURL
+		}
 	}
 	if !ev.isRelayout && len(ev.rawHTML) > 0 {
 		tab.RawHTML = ev.rawHTML
@@ -299,7 +307,9 @@ func (a *BrowserApp) applyEvent(ev uiEvent) {
 			a.state.LastLoadAt = time.Now()
 		}
 		if IsWebURL(tab.Page.URL) {
-			a.state.UpdatePinnedMetadata(tab.Page.URL, tab.DisplayTitle(), tab.Page.FaviconURL)
+			if tab.Pinned {
+				a.state.PersistPins()
+			}
 			a.prefetchFavicon(tab.Page.FaviconURL, tab.Page.URL)
 		}
 	}
@@ -450,90 +460,115 @@ func (a *BrowserApp) startAsyncLoad(tab *Tab, targetURL, method string, body []b
 			return
 		}
 
-		reqHeaders := make(http.Header)
-		var injectedCSS []string
+		const maxMetaRefreshHops = 3
+		var (
+			resp            *types.FetchResponse
+			finalURL        string
+			htmlBytes       []byte
+			injectedCSS     []string
+			subFetched      int
+			cacheHits       int
+			trackersBlocked int
+		)
 
-		// 1. Mod request hooks.
-		if a.mods != nil {
-			hookCtx := &types.ModHookContext{
-				URL:      targetURL,
-				Method:   method,
-				Headers:  reqHeaders,
-				Metadata: map[string]string{"resource_type": "document", "page_url": targetURL},
+		for hop := 0; hop <= maxMetaRefreshHops; hop++ {
+			reqHeaders := make(http.Header)
+			injectedCSS = nil
+
+			// 1. Mod request hooks.
+			if a.mods != nil {
+				hookCtx := &types.ModHookContext{
+					URL:      targetURL,
+					Method:   method,
+					Headers:  reqHeaders,
+					Metadata: map[string]string{"resource_type": "document", "page_url": targetURL},
+				}
+				if err := a.mods.RunRequestHooks(hookCtx); err == nil {
+					if hookCtx.Cancel {
+						a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: fmt.Errorf("navigation cancelled by active mod")})
+						return
+					}
+					if hookCtx.URL != "" {
+						targetURL = hookCtx.URL
+					}
+					if hookCtx.Headers != nil {
+						reqHeaders = hookCtx.Headers
+					}
+					injectedCSS = append(injectedCSS, hookCtx.InjectedCSS...)
+				}
 			}
-			if err := a.mods.RunRequestHooks(hookCtx); err == nil {
-				if hookCtx.Cancel {
-					a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: fmt.Errorf("navigation cancelled by active mod")})
-					return
+
+			// 2. Network fetch.
+			fetchReq := &types.FetchRequest{
+				URL:     targetURL,
+				Method:  method,
+				Headers: reqHeaders,
+				Body:    body,
+				Referer: referer,
+				Accept:  "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+				Timeout: timeout,
+			}
+			if method == http.MethodPost {
+				fetchReq.ContentType = "application/x-www-form-urlencoded"
+			}
+
+			var err error
+			resp, err = a.netClient.Fetch(ctx, fetchReq)
+			if err != nil {
+				a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: err})
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+
+			finalURL = resp.URL
+			if finalURL == "" {
+				finalURL = targetURL
+			}
+			htmlBytes = resp.Body
+			if resp.FromCache {
+				cacheHits++
+			}
+			if resp.ShortCircuited {
+				trackersBlocked++
+			}
+
+			// 3. Mod response & DOM hooks + injected CSS.
+			if a.mods != nil {
+				hookCtx := &types.ModHookContext{
+					URL:        finalURL,
+					Method:     method,
+					Headers:    resp.Headers,
+					StatusCode: resp.StatusCode,
+					HTML:       string(htmlBytes),
+					Metadata:   map[string]string{"resource_type": "document", "page_url": finalURL},
 				}
-				if hookCtx.URL != "" {
-					targetURL = hookCtx.URL
-				}
-				if hookCtx.Headers != nil {
-					reqHeaders = hookCtx.Headers
+				_ = a.mods.RunResponseHooks(hookCtx)
+				_ = a.mods.RunDOMHooks(hookCtx)
+				if hookCtx.HTML != "" {
+					htmlBytes = []byte(hookCtx.HTML)
 				}
 				injectedCSS = append(injectedCSS, hookCtx.InjectedCSS...)
+				injectedCSS = append(injectedCSS, a.mods.CollectInjectedCSS(finalURL)...)
 			}
-		}
 
-		// 2. Network fetch.
-		fetchReq := &types.FetchRequest{
-			URL:     targetURL,
-			Method:  method,
-			Headers: reqHeaders,
-			Body:    body,
-			Referer: referer,
-			Accept:  "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-			Timeout: timeout,
-		}
-		if method == http.MethodPost {
-			fetchReq.ContentType = "application/x-www-form-urlencoded"
-		}
-
-		resp, err := a.netClient.Fetch(ctx, fetchReq)
-		if err != nil {
-			a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: err})
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-
-		finalURL := resp.URL
-		if finalURL == "" {
-			finalURL = targetURL
-		}
-		htmlBytes := resp.Body
-
-		// 3. Mod response & DOM hooks + injected CSS.
-		if a.mods != nil {
-			hookCtx := &types.ModHookContext{
-				URL:        finalURL,
-				Method:     method,
-				Headers:    resp.Headers,
-				StatusCode: resp.StatusCode,
-				HTML:       string(htmlBytes),
-				Metadata:   map[string]string{"resource_type": "document", "page_url": finalURL},
+			// Follow safe immediate <meta http-equiv="refresh"> redirects (e.g. DuckDuckGo /l/?uddg=).
+			if hop < maxMetaRefreshHops {
+				if nextURL := extractMetaRefreshURL(htmlBytes, finalURL); nextURL != "" {
+					referer = finalURL
+					targetURL = nextURL
+					method = http.MethodGet
+					body = nil
+					continue
+				}
 			}
-			_ = a.mods.RunResponseHooks(hookCtx)
-			_ = a.mods.RunDOMHooks(hookCtx)
-			if hookCtx.HTML != "" {
-				htmlBytes = []byte(hookCtx.HTML)
-			}
-			injectedCSS = append(injectedCSS, hookCtx.InjectedCSS...)
-			injectedCSS = append(injectedCSS, a.mods.CollectInjectedCSS(finalURL)...)
+			break
 		}
 
 		// 4. External CSS subresource fetcher with local cache & counters.
 		var cssMu sync.Mutex
 		localCSSCache := make(map[string][]byte)
-		var subFetched, cacheHits, trackersBlocked int
-		if resp.FromCache {
-			cacheHits++
-		}
-		if resp.ShortCircuited {
-			trackersBlocked++
-		}
 
 		cssFetcher := func(rawCSSURL string) ([]byte, error) {
 			resolved := ResolveRelativeURL(finalURL, rawCSSURL)
@@ -701,15 +736,130 @@ func (a *BrowserApp) postEvent(ev uiEvent) {
 	a.invalidate()
 }
 
+// extractMetaRefreshURL scans htmlBytes for an immediate <meta http-equiv="refresh" content="0; url=...">
+// redirect and returns the resolved http(s) target URL if allowed by AllowPageInitiatedNavigation.
+// Non-http(s) targets (cobalt://, file:, javascript:, etc.), delayed refreshes (>5s), and self-redirects return "".
+func extractMetaRefreshURL(htmlBytes []byte, baseURL string) string {
+	const maxScanBytes = 128 * 1024
+	scan := htmlBytes
+	if len(scan) > maxScanBytes {
+		scan = scan[:maxScanBytes]
+	}
+	z := html.NewTokenizer(bytes.NewReader(scan))
+	templateDepth := 0
+	for {
+		tt := z.Next()
+		switch tt {
+		case html.ErrorToken:
+			return ""
+		case html.EndTagToken:
+			name, _ := z.TagName()
+			if strings.EqualFold(string(name), "template") && templateDepth > 0 {
+				templateDepth--
+			}
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, hasAttr := z.TagName()
+			tag := strings.ToLower(string(name))
+			if tag == "template" {
+				if tt == html.StartTagToken {
+					templateDepth++
+				}
+				continue
+			}
+			if templateDepth > 0 || tag != "meta" || !hasAttr {
+				continue
+			}
+			var httpEquiv, content string
+			for {
+				k, v, more := z.TagAttr()
+				ks := strings.ToLower(string(k))
+				if ks == "http-equiv" {
+					httpEquiv = string(v)
+				} else if ks == "content" {
+					content = string(v)
+				}
+				if !more {
+					break
+				}
+			}
+			if !strings.EqualFold(strings.TrimSpace(httpEquiv), "refresh") {
+				continue
+			}
+			rawTarget := parseMetaRefreshContent(content)
+			if rawTarget == "" {
+				continue
+			}
+			resolved := ResolveRelativeURL(baseURL, rawTarget)
+			if !IsWebURL(resolved) || !AllowPageInitiatedNavigation(baseURL, resolved) {
+				return ""
+			}
+			if resolved == baseURL {
+				return ""
+			}
+			return resolved
+		}
+	}
+}
+
+func parseMetaRefreshContent(content string) string {
+	s := strings.TrimSpace(content)
+	if s == "" {
+		return ""
+	}
+	// Parse leading numeric delay (optional fractional part).
+	i := 0
+	for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
+		i++
+	}
+	if i == 0 {
+		return ""
+	}
+	delay, err := strconv.ParseFloat(s[:i], 64)
+	if err != nil || delay < 0 || delay > 5.0 {
+		return ""
+	}
+	rest := strings.TrimSpace(s[i:])
+	if rest == "" {
+		return ""
+	}
+	if rest[0] == ';' || rest[0] == ',' {
+		rest = strings.TrimSpace(rest[1:])
+	}
+	if rest == "" {
+		return ""
+	}
+	// Strip optional case-insensitive "url=" prefix.
+	if len(rest) >= 3 && strings.EqualFold(rest[:3], "url") {
+		after := strings.TrimSpace(rest[3:])
+		if strings.HasPrefix(after, "=") {
+			rest = strings.TrimSpace(after[1:])
+		}
+	}
+	if rest == "" {
+		return ""
+	}
+	if rest[0] == '\'' || rest[0] == '"' {
+		q := rest[0]
+		rest = rest[1:]
+		if end := strings.IndexByte(rest, q); end >= 0 {
+			rest = rest[:end]
+		}
+	}
+	return strings.TrimSpace(rest)
+}
+
 // LayoutFrame renders one complete Cobalt UI frame (sidebar + rounded frosted viewport + drawers).
 func (a *BrowserApp) LayoutFrame(gtx layout.Context) layout.Dimensions {
 	a.DrainEvents()
 	a.handleGlobalShortcuts(gtx)
 
 	tab := a.state.CurrentTab()
-	if !a.state.SidebarOpen && a.state.OmniboxNeedsSync {
-		a.sidebar.SyncOmnibox(tab.Page.URL)
-		a.state.OmniboxNeedsSync = false
+	if !a.state.SidebarOpen {
+		a.sidebar.ClearOmniboxFocus()
+		if a.state.OmniboxNeedsSync {
+			a.sidebar.SyncOmnibox(tab.Page.URL)
+			a.state.OmniboxNeedsSync = false
+		}
 	}
 
 	// Paint seamless outer frosted window backdrop.
@@ -730,6 +880,13 @@ func (a *BrowserApp) LayoutFrame(gtx layout.Context) layout.Dimensions {
 		OnNavigate:     a.Navigate,
 		OnSelectTab: func(index int) {
 			if a.state.SelectTab(index) {
+				if cur := a.state.CurrentTab(); cur != nil && cur.Route() == RouteWeb &&
+					!cur.Page.Loading && len(cur.RawHTML) == 0 && len(cur.Page.DisplayList.Commands) == 0 && cur.Page.Error == "" {
+					cur.LoadSeq++
+					cur.Page.Loading = true
+					cur.LoadProgress = 0.15
+					a.startAsyncLoad(cur, cur.Page.URL, http.MethodGet, nil)
+				}
 				a.invalidate()
 			}
 		},
@@ -744,11 +901,6 @@ func (a *BrowserApp) LayoutFrame(gtx layout.Context) layout.Dimensions {
 				a.prefetchFavicon(t.Page.FaviconURL, t.Page.URL)
 			}
 			a.invalidate()
-		},
-		OnUnpinTile: func(index int) {
-			if a.state.UnpinAt(index) {
-				a.invalidate()
-			}
 		},
 		OnNewTab: func() {
 			a.state.NewTab(a.state.HomeURL)
