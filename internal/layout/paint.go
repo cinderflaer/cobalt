@@ -98,7 +98,7 @@ func (c *ctx) fillBox(ref boxRef, r types.Rect, cs *css.ComputedStyle) {
 	if ref.clip {
 		c.cmds[ref.base+6] = types.DrawCmd{Op: types.DrawClipPush, Rect: types.Rect{
 			X: r.X + cs.BorderLeftWidth, Y: r.Y + cs.BorderTopWidth,
-			W: max(r.W-cs.BorderLeftWidth-cs.BorderRightWidth, 0),
+			W: max(r.W-cs.BorderLeftWidth-cs.BorderRightWidth, 0) + ref.clipPad,
 			H: max(r.H-cs.BorderTopWidth-cs.BorderBottomWidth, 0)}}
 	}
 }
@@ -118,7 +118,7 @@ func (c *ctx) emitText(r types.Rect, text string, cs *css.ComputedStyle, decorat
 		return
 	}
 	st := types.TextStyle{
-		FontFamily: cs.FontFamily, FontSize: cs.FontSize, FontWeight: cs.FontWeight,
+		FontFamily: cs.FontFamily, FontSize: renderFontSize(cs.FontSize), FontWeight: cs.FontWeight,
 		Italic: cs.FontItalic, Monospace: cs.Monospace, Color: c.col(cs.Color),
 		LineHeight: cs.LineHeight, Align: cs.TextAlign,
 	}

@@ -590,3 +590,16 @@ func BenchmarkParseCSS(b *testing.B) {
 }
 
 func C(r, g, b, a uint8) types.Color { return types.Color{R: r, G: g, B: b, A: a} }
+
+func TestNoscriptNotHiddenInUA(t *testing.T) {
+	d, _, body := page()
+	ns := el(d, body, "noscript")
+	p := el(d, ns, "p")
+	st := ComputeStyles(d, nil, 1024, 768, false)
+	if st.Style(ns).Display == DisplayNone {
+		t.Fatalf("expected <noscript> to be visible when JS is disabled, got DisplayNone")
+	}
+	if st.Style(p).Display != DisplayBlock {
+		t.Fatalf("expected <p> inside <noscript> to be DisplayBlock, got %v", st.Style(p).Display)
+	}
+}

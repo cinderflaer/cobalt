@@ -763,3 +763,223 @@ func cssEnv(e *Engine) css.MediaEnv {
 func styleOnly(doc *dom.Document, sheets []*css.Stylesheet, e *Engine) *css.StyleTree {
 	return css.ComputeStyles(doc, sheets, 1200, e.viewportHeight, e.darkMode)
 }
+
+func TestGoFontMetricsExactAndInlineBoldSpacing(t *testing.T) {
+	// Verify exact gofont glyph advances across variants and non-ASCII runes.
+	regW := measure("YouTube", 14, false, false, false)
+	boldW := measure("YouTube", 14, true, false, false)
+	italicW := measure("YouTube", 14, false, true, false)
+	boldItalicW := measure("YouTube", 14, true, true, false)
+	monoW := measure("YouTube", 14, false, false, true)
+	if !(regW > 55 && regW < 59) {
+		t.Fatalf("unexpected regular YouTube width at 14px: %.2f", regW)
+	}
+	if !(boldW > 58 && boldW < 62) {
+		t.Fatalf("unexpected bold YouTube width at 14px: %.2f", boldW)
+	}
+	if italicW <= regW {
+		t.Fatalf("expected goitalic width (%.2f) > goregular (%.2f)", italicW, regW)
+	}
+	if boldItalicW <= regW {
+		t.Fatalf("expected gobolditalic width (%.2f) > goregular (%.2f)", boldItalicW, regW)
+	}
+	// Go Mono has uniform 0.6em advance (7 * 0.6 * 14 = 58.8px).
+	if math.Abs(float64(monoW-7*0.6*14)) > 0.2 {
+		t.Fatalf("unexpected gomono width: %.2f", monoW)
+	}
+	// Non-ASCII runes (en-dash, em-dash, middle dot, German umlauts/eszett) use real TTF advances.
+	if emW, enW := measure("—", 16, false, false, false), measure("–", 16, false, false, false); emW <= enW {
+		t.Fatalf("expected em-dash (%.2f) wider than en-dash (%.2f)", emW, enW)
+	}
+	if measure("ö", 16, false, false, false) <= 0 || measure("ß", 16, false, false, false) <= 0 || measure("·", 16, false, false, false) <= 0 {
+		t.Fatal("non-ASCII gofont glyphs returned zero width")
+	}
+
+	// Verify <b>YouTube</b>. places "." immediately flush against "YouTube" with zero extra gap
+	// and uses snapped integer FontSize so Gio shaping matches layout width.
+	p := lay(t, `<!doctype html><html><body style="font-size:14.4px"><p>world on <b>YouTube</b>.</p></body></html>`, 800)
+	ts := texts(p)
+	if len(ts) != 3 {
+		t.Fatalf("expected 3 text cmds, got %d: %+v", len(ts), ts)
+	}
+	if ts[1].Text != "YouTube" || ts[2].Text != "." {
+		t.Fatalf("unexpected runs: %q, %q, %q", ts[0].Text, ts[1].Text, ts[2].Text)
+	}
+	if ts[1].Style.FontSize != 14 {
+		t.Fatalf("expected snapped FontSize 14, got %v", ts[1].Style.FontSize)
+	}
+	gap := ts[2].Rect.X - (ts[1].Rect.X + ts[1].Rect.W)
+	if math.Abs(float64(gap)) > 0.05 {
+		t.Fatalf("unexpected gap %.3f between bold YouTube and period", gap)
+	}
+}
+
+func TestSubmitButtonSizingAndTextClamping(t *testing.T) {
+	src := `<!doctype html><html><head><style>
+	.search { position: relative; width: 590px; height: 44px; border: 1px solid #ddd; background: #fff; box-sizing: border-box; padding-left: 11px; padding-right: 90px; }
+	.search__input { display: block; width: 100%; height: 44px; border: none; background: none; font-size: 16px; }
+	.search__button { position: absolute; top: 0; bottom: 0; right: 2px; width: 1em; padding: 0 0.64em; font-size: 18px; text-align: center; }
+	.narrow { width: 42px; font-size: 16px; }
+	.explicit-s { font-size: 16px; }
+	.tiny-long { width: 44px; font-size: 16px; }
+	</style></head><body>
+	<form action="/search" method="get">
+		<div class="search">
+			<input class="search__input" type="text" name="q" value="youtube">
+			<input class="search__button" type="submit" value="">
+		</div>
+		<input class="narrow" type="submit">
+		<input class="explicit-s" type="submit" value="S">
+		<input class="tiny-long" type="submit" value="VeryLongSubmitButton">
+	</form></body></html>`
+	p := lay(t, src, 800)
+
+	// Verify borderless search__input did not emit a redundant default border inside .search.
+	borders := 0
+	for _, c := range p.DisplayList.Commands {
+		if c.Op == types.DrawBorder && math.Abs(float64(c.Rect.W-487)) < 10 {
+			borders++
+		}
+	}
+	if borders != 0 {
+		t.Fatalf("expected border:none; background:none search input to suppress fallback UA border, got %d", borders)
+	}
+
+	// Collect submit button hit regions and text commands.
+	var submits []types.HitRegion
+	for _, h := range p.DisplayList.HitRegions {
+		if h.Kind == types.HitSubmit {
+			submits = append(submits, h)
+		}
+	}
+	if len(submits) != 4 {
+		t.Fatalf("expected 4 submit buttons, got %d", len(submits))
+	}
+	// 1) DDG-style empty value="" submit button -> compact "Go", aligned vertically with 44px search bar.
+	if submits[0].Label != "Go" {
+		t.Fatalf("expected empty-value submit button label 'Go', got %q", submits[0].Label)
+	}
+	if submits[0].Rect.H < 40 {
+		t.Fatalf("expected top:0; bottom:0 submit button to fill search bar height, got %.1f", submits[0].Rect.H)
+	}
+	// 2) Omitted value on narrow (<56px) CSS-constrained submit button -> "Go".
+	if submits[1].Label != "Go" {
+		t.Fatalf("expected narrow omitted-value submit label 'Go', got %q", submits[1].Label)
+	}
+	// 3) Explicit value="S" must be respected and never overridden with "Submit".
+	if submits[2].Label != "S" {
+		t.Fatalf("expected explicit value 'S' to be preserved, got %q", submits[2].Label)
+	}
+	// 4) Every button's DrawText must have X >= button.Rect.X (never negative left offset!)
+	// and be left-aligned so Gio never re-centers/clips inside a tight box.
+	for _, sub := range submits {
+		found := false
+		for _, c := range p.DisplayList.Commands {
+			if c.Op == types.DrawText && c.Rect.Y >= sub.Rect.Y && c.Rect.Y <= sub.Rect.Y+sub.Rect.H &&
+				c.Rect.X >= sub.Rect.X-1 && c.Rect.X <= sub.Rect.X+sub.Rect.W {
+				found = true
+				if c.Rect.X < sub.Rect.X {
+					t.Errorf("button %q text X (%.2f) < button X (%.2f)", sub.Label, c.Rect.X, sub.Rect.X)
+				}
+				if c.Style.Align != types.TextAlignLeft {
+					t.Errorf("button %q text align=%v, want left", sub.Label, c.Style.Align)
+				}
+				if sub.Label == "VeryLongSubmitButton" && !strings.HasSuffix(c.Text, "…") {
+					t.Errorf("expected oversized label to truncate cleanly with ellipsis, got %q", c.Text)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no DrawText found inside submit button %q rect %+v", sub.Label, sub.Rect)
+		}
+	}
+}
+
+func TestSelectDropdownFullBorderAndIndicator(t *testing.T) {
+	src := `<!doctype html><html><head><style>
+	.frm__select { box-sizing: border-box; display: inline-block; position: relative; overflow: hidden; width: 145px; margin-right: 5px; border: none; background: transparent; }
+	.frm__select select { display: block; width: 140% !important; padding: 0 28px 0 0.75em; border: none !important; background: none; font-size: 14.4px; }
+	</style></head><body>
+	<div class="frm__select"><select name="kl"><option value="">All Regions</option><option value="us-en">US</option></select></div>
+	<div class="frm__select"><select name="df"><option value="">Any Time</option><option value="d">Past Day</option></select></div>
+	</body></html>`
+	p := lay(t, src, 800)
+
+	var selHits []types.HitRegion
+	for _, h := range p.DisplayList.HitRegions {
+		if h.InputType == "select" {
+			selHits = append(selHits, h)
+		}
+	}
+	if len(selHits) != 2 {
+		t.Fatalf("expected 2 select controls, got %d", len(selHits))
+	}
+	// Both selects must clamp their width to their 145px wrapper (not 140% = 241.8px)
+	// and have positive spacing between siblings.
+	for i, sh := range selHits {
+		if sh.Rect.W > 145.5 {
+			t.Errorf("select %d width %.1f exceeds 145px container", i, sh.Rect.W)
+		}
+	}
+	if selHits[1].Rect.X <= selHits[0].Rect.X+selHits[0].Rect.W {
+		t.Errorf("sibling selects overlap: first ends at %.1f, second starts at %.1f", selHits[0].Rect.X+selHits[0].Rect.W, selHits[1].Rect.X)
+	}
+
+	// Each select must emit a full 4-sided DrawBorder strictly inside its 145px container
+	// AND a visible dropdown indicator glyph inside the box.
+	borderCount, arrowCount := 0, 0
+	for _, c := range p.DisplayList.Commands {
+		if c.Op == types.DrawBorder {
+			for _, sh := range selHits {
+				if c.Rect.X >= sh.Rect.X && c.Rect.X+c.Rect.W <= sh.Rect.X+sh.Rect.W+0.01 {
+					borderCount++
+					break
+				}
+			}
+		}
+		if c.Op == types.DrawText && c.Text == "▼" {
+			for _, sh := range selHits {
+				if c.Rect.X >= sh.Rect.X && c.Rect.X+c.Rect.W <= sh.Rect.X+sh.Rect.W {
+					arrowCount++
+					break
+				}
+			}
+		}
+	}
+	if borderCount != 2 {
+		t.Fatalf("expected 2 unclipped 4-sided select borders, got %d", borderCount)
+	}
+	if arrowCount != 2 {
+		t.Fatalf("expected 2 visible select dropdown indicators inside bounds, got %d", arrowCount)
+	}
+}
+
+func TestOverflowHiddenHeadingDoesNotClipLastGlyph(t *testing.T) {
+	src := `<!doctype html><html><head><style>
+	.result__title { display: block; font-size: 18.864px; max-width: 100%; }
+	.result__a { display: inline-block; max-width: 100%; white-space: nowrap; overflow: hidden; }
+	</style></head><body>
+	<h2 class="result__title"><a class="result__a" href="https://about.youtube/">About YouTube – YouTube</a></h2>
+	<h2 class="result__title"><a class="result__a" href="https://en.wikipedia.org/">YouTube (YouTube channel) – Wikipedia</a></h2>
+	</body></html>`
+	p := lay(t, src, 800)
+
+	checked := 0
+	cmds := p.DisplayList.Commands
+	for i := 1; i < len(cmds); i++ {
+		if cmds[i].Op == types.DrawText && (strings.Contains(cmds[i].Text, "About YouTube") || strings.Contains(cmds[i].Text, "Wikipedia")) {
+			// Preceding command is the .result__a DrawClipPush.
+			clipCmd := cmds[i-1]
+			if clipCmd.Op != types.DrawClipPush {
+				t.Fatalf("expected DrawClipPush before heading %q, got op %v", cmds[i].Text, clipCmd.Op)
+			}
+			if clipCmd.Rect.W < cmds[i].Rect.W+1.5 {
+				t.Errorf("heading %q clip width %.2f too tight for text width %.2f", cmds[i].Text, clipCmd.Rect.W, cmds[i].Rect.W)
+			}
+			checked++
+		}
+	}
+	if checked != 2 {
+		t.Fatalf("expected 2 overflow:hidden headings checked, got %d", checked)
+	}
+}

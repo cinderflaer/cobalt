@@ -5,7 +5,7 @@ import "sync"
 const uaCSS = `
 html { display: block; font-size: 16px; line-height: 1.45; color: #1a1a1a; background-color: #ffffff; }
 body { display: block; margin: 8px; font-size: 16px; line-height: 1.45; color: #1a1a1a; background-color: #ffffff; }
-head, script, style, title, meta, link, base, template, noscript, area, param, source, track, [hidden] { display: none; }
+head, script, style, title, meta, link, base, template, area, param, source, track, [hidden] { display: none; }
 div, header, footer, nav, main, section, article, aside, figure, figcaption, hgroup, address, search, details, summary, dl, dt, form, fieldset, legend, menu, center { display: block; }
 address { font-style: italic; }
 center { text-align: center; }

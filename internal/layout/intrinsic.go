@@ -9,23 +9,23 @@ import (
 
 // textMinMax returns the min-content (longest word) and max-content widths of s.
 func textMinMax(s string, cs *css.ComputedStyle) (mn, mx float32) {
-	fs, bold, mono := cs.FontSize, cs.FontWeight >= 600, cs.Monospace
+	fs, bold, italic, mono := cs.FontSize, cs.FontWeight >= 600, cs.FontItalic, cs.Monospace
 	switch cs.WhiteSpace {
 	case css.WhiteSpacePre, css.WhiteSpacePreWrap:
 		for _, line := range strings.Split(s, "\n") {
-			w := measure(line, fs, bold, mono)
+			w := measure(line, fs, bold, italic, mono)
 			mx = max(mx, w)
 			if cs.WhiteSpace == css.WhiteSpacePre {
 				mn = max(mn, w)
 			} else {
 				for _, wd := range strings.Fields(line) {
-					mn = max(mn, measure(wd, fs, bold, mono))
+					mn = max(mn, measure(wd, fs, bold, italic, mono))
 				}
 			}
 		}
 		return
 	}
-	sp := spaceWidth(fs, bold, mono)
+	sp := spaceWidth(fs, bold, italic, mono)
 	first := true
 	i := 0
 	for i < len(s) {
@@ -37,7 +37,7 @@ func textMinMax(s string, cs *css.ComputedStyle) (mn, mx float32) {
 		for j < len(s) && !isWS(s[j]) {
 			j++
 		}
-		w := measure(s[i:j], fs, bold, mono)
+		w := measure(s[i:j], fs, bold, italic, mono)
 		mn = max(mn, w)
 		if !first {
 			mx += sp

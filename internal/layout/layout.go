@@ -34,8 +34,9 @@ type geom struct {
 }
 
 type boxRef struct {
-	base int // first reserved slot or -1
-	clip bool
+	base    int // first reserved slot or -1
+	clip    bool
+	clipPad float32 // extra horizontal clip allowance for auto-width text-only boxes
 }
 
 type boxOpts struct {
@@ -423,6 +424,7 @@ func (c *ctx) layoutBox(id dom.NodeID, x, y, availW float32, o boxOpts) boxRes {
 
 	// ---- width
 	var outerW float32
+	shrinkFits := false
 	if o.forceW >= 0 {
 		outerW = o.forceW
 		g.mlAuto, g.mrAuto = false, false
@@ -440,10 +442,17 @@ func (c *ctx) layoutBox(id dom.NodeID, x, y, availW float32, o boxOpts) boxRes {
 			cmin, cmax := c.contentIntrinsic(id)
 			avail := availW - g.ml - g.mr - extW
 			cw = min(cmax, max(cmin, avail))
+			if !isTable && cmax <= avail {
+				shrinkFits = true
+			}
 		} else {
 			cw = availW - g.ml - g.mr - extW
 		}
+		preClamp := cw
 		cw = c.clampW(cs, cw, availW, extW)
+		if cw < preClamp {
+			shrinkFits = false
+		}
 		outerW = cw + extW
 		if !o.shrink || isTable {
 			if free := availW - outerW - g.ml - g.mr; free > 0 {
@@ -490,6 +499,9 @@ func (c *ctx) layoutBox(id dom.NodeID, x, y, availW float32, o boxOpts) boxRes {
 	cmdStart, hitStart := len(c.cmds), len(c.hits)
 	visible := cs.Visibility == css.VisibilityVisible
 	ref := c.reserve(cs)
+	if ref.clip && shrinkFits && !cs.HasBackground && !hasBorder(cs) {
+		ref.clipPad = 2
+	}
 	linkHit := -1
 	if n.Tag == dom.TagA && visible {
 		if href := c.attr(id, "href"); href != "" {
@@ -632,7 +644,7 @@ func (c *ctx) emitMarker(cs *css.ComputedStyle, cx, cy float32, num int) {
 	default:
 		return
 	}
-	w := measure(t, cs.FontSize, cs.FontWeight >= 600, cs.Monospace)
+	w := measure(t, cs.FontSize, cs.FontWeight >= 600, cs.FontItalic, cs.Monospace)
 	if cs.ListStyleType != css.ListStyleDecimal {
 		w = cs.FontSize * 0.6
 	}
@@ -725,7 +737,8 @@ func (c *ctx) layoutAbs(e absEntry, r types.Rect) {
 		outerW = c.clampW(cs, min(cmax, max(cmin, avail)), r.W, extW) + extW
 		opts.forceW = outerW
 	}
-	if hasT && hasB && cs.Height.IsAuto() && !replaced {
+	formControl := n.Tag == dom.TagInput || n.Tag == dom.TagButton || n.Tag == dom.TagSelect || n.Tag == dom.TagTextarea
+	if hasT && hasB && cs.Height.IsAuto() && (!replaced || formControl) {
 		opts.forceH = max(r.H-T-B-g.mt-g.mb, 0)
 	}
 	_ = extH

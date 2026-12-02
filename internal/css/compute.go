@@ -131,10 +131,12 @@ type ComputedStyle struct {
 	OverflowY  Overflow
 	WhiteSpace WhiteSpace
 
-	Color           types.Color
-	BackgroundColor types.Color
-	HasBackground   bool
-	Opacity         float32
+	Color              types.Color
+	BackgroundColor    types.Color
+	HasBackground      bool
+	BackgroundExplicit bool
+	BorderExplicit     bool
+	Opacity            float32
 
 	FontFamily        string
 	FontSize          float32
@@ -517,6 +519,7 @@ func copyProp(dst, src *ComputedStyle, p string) {
 		dst.Color = src.Color
 	case "background-color":
 		dst.BackgroundColor = src.BackgroundColor
+		dst.BackgroundExplicit = src.BackgroundExplicit
 	case "opacity":
 		dst.Opacity = src.Opacity
 	case "font-family":
@@ -752,6 +755,7 @@ func (c *computer) apply(cs, parent *ComputedStyle, prop, val string) {
 	case "background-color":
 		if col, ok := c.colorVal(cs, v); ok {
 			cs.BackgroundColor = col
+			cs.BackgroundExplicit = true
 		}
 	case "opacity":
 		if n, ok := ParseNumber(strings.TrimSuffix(v, "%")); ok {
@@ -965,18 +969,23 @@ func (c *computer) apply(cs, parent *ComputedStyle, prop, val string) {
 					switch lv {
 					case "thin":
 						cs.bRaw[i] = 1
+						cs.BorderExplicit = true
 					case "medium":
 						cs.bRaw[i] = 3
+						cs.BorderExplicit = true
 					case "thick":
 						cs.bRaw[i] = 5
+						cs.BorderExplicit = true
 					default:
 						if l, ok := ParseLength(lv); ok && l.Unit != UnitAuto && l.Unit != UnitNone && l.Unit != UnitPercent {
 							cs.bRaw[i] = max(0, c.lenPx(l, cs.FontSize))
+							cs.BorderExplicit = true
 						}
 					}
 				case "style":
 					if isBorderStyle(lv) {
 						cs.bVis[i] = lv != "none" && lv != "hidden"
+						cs.BorderExplicit = true
 					}
 				case "color":
 					if IsCurrentColor(v) {

@@ -42,22 +42,33 @@ func (c *ctx) collapsedText(id dom.NodeID) string {
 
 func (c *ctx) buttonLabel(id dom.NodeID, n *dom.Node) string {
 	if n.Tag == dom.TagInput {
-		v := c.attr(id, "value")
-		if v == "" {
-			switch c.inputType(id) {
-			case "submit":
-				v = "Submit"
-			case "reset":
-				v = "Reset"
+		if c.doc.HasAttribute(id, "value") {
+			v := strings.TrimSpace(c.attr(id, "value"))
+			if v != "" {
+				return v
 			}
+			// Explicit empty value="" on a submit input (commonly paired with a
+			// CSS background-image icon like DuckDuckGo's search button): show a
+			// compact "Go" label so the control stays clear without clipping.
+			if c.inputType(id) == "submit" {
+				return "Go"
+			}
+			return ""
 		}
-		return v
+		switch c.inputType(id) {
+		case "submit":
+			return "Submit"
+		case "reset":
+			return "Reset"
+		}
+		return ""
 	}
 	return c.collapsedText(id)
 }
 
 func (c *ctx) selectedOption(id dom.NodeID) (label, value string, maxW float32) {
 	cs := &c.st.Styles[id]
+	bold, italic, mono := cs.FontWeight >= 600, cs.FontItalic, cs.Monospace
 	first := true
 	found := false
 	c.doc.Walk(id, func(o dom.NodeID) bool {
@@ -70,7 +81,7 @@ func (c *ctx) selectedOption(id dom.NodeID) (label, value string, maxW float32) 
 		if !c.doc.HasAttribute(o, "value") {
 			v = t
 		}
-		maxW = max(maxW, measure(t, cs.FontSize, false, false))
+		maxW = max(maxW, measure(t, cs.FontSize, bold, italic, mono))
 		if (first && !found) || (c.doc.HasAttribute(o, "selected") && !found) {
 			label, value = t, v
 			if c.doc.HasAttribute(o, "selected") {
@@ -158,6 +169,7 @@ func (c *ctx) replacedDims(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, av
 			setOuter(14-extW, 14-extH)
 		case "submit", "button", "reset", "image":
 			setOuter(c.buttonContentW(id, n, cs, g), c.buttonContentH(cs, g))
+			w = c.clampReplacedW(cs, w, availW, extW, bb, pctOK)
 		default:
 			cw := float32(170)
 			if sz, ok := numAttr(c, id, "size"); ok && sz > 0 {
@@ -167,6 +179,7 @@ func (c *ctx) replacedDims(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, av
 		}
 	case dom.TagButton:
 		setOuter(c.buttonContentW(id, n, cs, g), c.buttonContentH(cs, g))
+		w = c.clampReplacedW(cs, w, availW, extW, bb, pctOK)
 	case dom.TagTextarea:
 		cols, rows := float32(20), float32(2)
 		if v, ok := numAttr(c, id, "cols"); ok && v > 0 {
@@ -179,6 +192,12 @@ func (c *ctx) replacedDims(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, av
 	case dom.TagSelect:
 		_, _, mw := c.selectedOption(id)
 		setOuter(max(mw+34, 60)-extW, max(cs.LineHeight+10, 28)-extH)
+		if wSet && availW > 0 && cs.Width.Unit == css.UnitPercent && cs.Width.Value > 100 && w+extW > availW {
+			// Legacy CSS hack (e.g., width: 140% inside an overflow:hidden wrapper)
+			// intended only to hide OS-native dropdown arrows; clamp to availW so
+			// Cobalt's 4-sided border and dropdown indicator remain unclipped.
+			w = max(availW-extW, 0)
+		}
 	case dom.TagSvg:
 		aw, _ := numAttr(c, id, "width")
 		ah, _ := numAttr(c, id, "height")
@@ -199,10 +218,29 @@ func (c *ctx) replacedDims(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, av
 	return max(w, 0) + extW, max(h, 0) + extH
 }
 
+func (c *ctx) clampReplacedW(cs *css.ComputedStyle, w, availW, extW float32, bb bool, pctOK func(css.Length) bool) float32 {
+	if !cs.MaxWidth.IsNone() && !cs.MaxWidth.IsAuto() && pctOK(cs.MaxWidth) {
+		mw := c.res(cs.MaxWidth, max(availW, 0), cs)
+		if bb {
+			mw -= extW
+		}
+		w = min(w, max(mw, 0))
+	}
+	if !cs.MinWidth.IsAuto() && !cs.MinWidth.IsNone() && pctOK(cs.MinWidth) {
+		mw := c.res(cs.MinWidth, max(availW, 0), cs)
+		if bb {
+			mw -= extW
+		}
+		w = max(w, mw)
+	}
+	return max(w, 0)
+}
+
 func (c *ctx) buttonContentW(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g geom) float32 {
-	tw := measure(c.buttonLabel(id, n), cs.FontSize, cs.FontWeight >= 600, cs.Monospace)
-	if g.pl+g.pr == 0 {
-		return max(tw+24, 60-g.bl-g.br)
+	tw := measure(c.buttonLabel(id, n), cs.FontSize, cs.FontWeight >= 600, cs.FontItalic, cs.Monospace)
+	pad := g.pl + g.pr
+	if pad < 16 {
+		return max(tw+(16-pad), 44-g.bl-g.br-pad)
 	}
 	return tw
 }
@@ -306,11 +344,14 @@ func (c *ctx) controlID(id dom.NodeID) string {
 }
 
 // controlBox draws the default (or CSS-styled) frame of a form control and
-// returns the foreground text color.
-func (c *ctx) controlBox(cs *css.ComputedStyle, r types.Rect, fill types.Color, radius float32) types.Color {
-	styled := cs.HasBackground || hasBorder(cs)
+// returns the foreground text color. When allowBorderless is true and the
+// author explicitly cleared both border and background (e.g. border: none;
+// background: none; on a search input wrapped in a styled container), no
+// fallback UA border or fill is painted.
+func (c *ctx) controlBox(cs *css.ComputedStyle, r types.Rect, fill types.Color, radius float32, allowBorderless bool) types.Color {
+	styled := cs.HasBackground || hasBorder(cs) || (allowBorderless && cs.BorderExplicit && cs.BackgroundExplicit)
 	if styled {
-		if cs.HasBackground {
+		if cs.HasBackground || (allowBorderless && cs.BorderExplicit && cs.BackgroundExplicit) {
 			return cs.Color
 		}
 		return ctlText
@@ -324,25 +365,42 @@ func (c *ctx) controlBox(cs *css.ComputedStyle, r types.Rect, fill types.Color, 
 	return ctlText
 }
 
-func (c *ctx) ctlText(r types.Rect, text string, cs *css.ComputedStyle, col types.Color, center bool, g geom) {
+func (c *ctx) ctlText(r types.Rect, text string, cs *css.ComputedStyle, col types.Color, center, truncate bool, g geom) {
 	if text == "" {
 		return
 	}
 	tcs := *cs
 	tcs.Color = col
-	tw := measure(text, cs.FontSize, cs.FontWeight >= 600, cs.Monospace)
-	inset := ctlInsetX
-	if g.pl+g.bl > 0 {
-		inset = g.pl + g.bl
+	// ctlText computes tx explicitly; force left alignment so the renderer
+	// does not re-center or prematurely ellipsize within a tight text rect.
+	tcs.TextAlign = types.TextAlignLeft
+	bold, italic, mono := cs.FontWeight >= 600, cs.FontItalic, cs.Monospace
+	padL := g.bl + g.pl
+	padR := g.br + g.pr
+	if padL == 0 && padR == 0 {
+		padL, padR = ctlInsetX, ctlInsetX
 	}
-	tx := r.X + inset
+	minPad := min(padL, max(float32(2), r.W/8))
+	availTextW := max(r.W-2*minPad, 0)
+	tw := measure(text, cs.FontSize, bold, italic, mono)
+	if truncate && tw > availTextW && availTextW > 0 {
+		text = truncateText(text, availTextW, cs.FontSize, bold, italic, mono)
+		tw = measure(text, cs.FontSize, bold, italic, mono)
+	}
+	tx := r.X + padL
 	if center {
 		tx = r.X + (r.W-tw)/2
+		if tx < r.X+minPad {
+			tx = r.X + minPad
+		}
+	} else if tx > r.X+r.W-minPad {
+		tx = r.X + minPad
 	}
-	ty := r.Y + (r.H-cs.LineHeight)/2
+	textH := renderFontSize(cs.FontSize) * 1.2
+	ty := r.Y + (r.H-textH)/2
 	tcs.TextUnderline, tcs.TextStrikethrough = false, false
 	c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawClipPush, Rect: r})
-	c.emitText(types.Rect{X: tx, Y: ty, W: tw, H: cs.LineHeight}, text, &tcs, false)
+	c.emitText(types.Rect{X: tx, Y: ty, W: tw, H: textH}, text, &tcs, false)
 	c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawClipPop})
 }
 
@@ -397,9 +455,12 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 			c.hits = append(c.hits, hr)
 			return r.H
 		case "submit", "button", "reset", "image":
-			col := c.controlBox(cs, r, ctlButton, 4)
+			col := c.controlBox(cs, r, ctlButton, 4, false)
 			label := c.buttonLabel(id, n)
-			c.ctlText(r, label, cs, col, true, g)
+			if t == "submit" && !c.doc.HasAttribute(id, "value") && r.W < 56 {
+				label = "Go"
+			}
+			c.ctlText(r, label, cs, col, true, true, g)
 			kind := types.HitButton
 			if t == "submit" || t == "image" {
 				kind = types.HitSubmit
@@ -409,7 +470,7 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 			c.hits = append(c.hits, hr)
 			return ctlBase
 		default:
-			col := c.controlBox(cs, r, ctlFill, 3)
+			col := c.controlBox(cs, r, ctlFill, 3, true)
 			val := c.attr(id, "value")
 			text, tc := val, col
 			if t == "password" {
@@ -418,16 +479,16 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 			if val == "" {
 				text, tc = c.attr(id, "placeholder"), ctlMuted
 			}
-			c.ctlText(r, text, cs, tc, false, g)
+			c.ctlText(r, text, cs, tc, false, false, g)
 			hr := ctl(types.HitInput)
 			hr.InputType, hr.Value = t, val
 			c.hits = append(c.hits, hr)
 			return ctlBase
 		}
 	case dom.TagButton:
-		col := c.controlBox(cs, r, ctlButton, 4)
+		col := c.controlBox(cs, r, ctlButton, 4, false)
 		label := c.buttonLabel(id, n)
-		c.ctlText(r, label, cs, col, true, g)
+		c.ctlText(r, label, cs, col, true, true, g)
 		t := strings.ToLower(strings.TrimSpace(c.attr(id, "type")))
 		kind := types.HitButton
 		if (t == "" || t == "submit") && c.inForm(id) {
@@ -441,7 +502,7 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 		c.hits = append(c.hits, hr)
 		return ctlBase
 	case dom.TagTextarea:
-		col := c.controlBox(cs, r, ctlFill, 3)
+		col := c.controlBox(cs, r, ctlFill, 3, true)
 		val := c.doc.TextContent(id)
 		val = strings.TrimPrefix(val, "\n")
 		tc := col
@@ -452,12 +513,13 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 		c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawClipPush, Rect: r})
 		tcs := *cs
 		tcs.Color = tc
+		tcs.TextAlign = types.TextAlignLeft
 		ty := r.Y + 6
 		for _, ln := range strings.Split(text, "\n") {
 			if ty > r.Y+r.H {
 				break
 			}
-			c.emitText(types.Rect{X: r.X + ctlInsetX, Y: ty, W: measure(ln, fs, false, cs.Monospace), H: cs.LineHeight}, strings.TrimRight(ln, "\r"), &tcs, false)
+			c.emitText(types.Rect{X: r.X + ctlInsetX, Y: ty, W: measure(ln, fs, false, cs.FontItalic, cs.Monospace), H: cs.LineHeight}, strings.TrimRight(ln, "\r"), &tcs, false)
 			ty += cs.LineHeight
 		}
 		c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawClipPop})
@@ -466,12 +528,21 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 		c.hits = append(c.hits, hr)
 		return r.H/2 + 0.3*fs
 	case dom.TagSelect:
-		col := c.controlBox(cs, r, ctlFill, 3)
+		frame := r
+		if !cs.HasBackground && !hasBorder(cs) && r.W >= 4 && r.H >= 4 {
+			// Inset by 1px so centered 1px borders stay crisp inside overflow:hidden wrappers.
+			frame = types.Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: r.H - 2}
+		}
+		col := c.controlBox(cs, frame, ctlFill, 3, false)
 		label, value, _ := c.selectedOption(id)
-		c.ctlText(types.Rect{X: r.X, Y: r.Y, W: r.W - 20, H: r.H}, label, cs, col, false, g)
+		c.ctlText(types.Rect{X: frame.X, Y: frame.Y, W: max(frame.W-20, 0), H: frame.H}, label, cs, col, false, true, g)
 		tcs := *cs
 		tcs.Color = ctlMuted
-		c.emitText(types.Rect{X: r.X + r.W - 18, Y: r.Y + (r.H-cs.LineHeight)/2, W: 10, H: cs.LineHeight}, "▾", &tcs, false)
+		tcs.TextAlign = types.TextAlignLeft
+		tcs.FontSize = max(cs.FontSize*0.6, 9)
+		tcs.LineHeight = tcs.FontSize * 1.2
+		aw := measure("▼", tcs.FontSize, false, false, false)
+		c.emitText(types.Rect{X: frame.X + max(frame.W-aw-8, 0), Y: frame.Y + (frame.H-tcs.LineHeight)/2, W: aw, H: tcs.LineHeight}, "▼", &tcs, false)
 		hr := ctl(types.HitInput)
 		hr.InputType, hr.Value = "select", value
 		c.hits = append(c.hits, hr)

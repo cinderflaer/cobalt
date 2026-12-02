@@ -163,14 +163,14 @@ func (b *lineBuilder) space(cs *css.ComputedStyle) {
 		return
 	}
 	b.pend = true
-	b.pendW = spaceWidth(cs.FontSize, cs.FontWeight >= 600, cs.Monospace)
+	b.pendW = spaceWidth(cs.FontSize, cs.FontWeight >= 600, cs.FontItalic, cs.Monospace)
 }
 
 func (b *lineBuilder) text(id dom.NodeID, n *dom.Node) {
 	cs := &b.c.st.Styles[id]
 	data := n.Data
 	owner := n.Parent
-	bold, mono := cs.FontWeight >= 600, cs.Monospace
+	bold, italic, mono := cs.FontWeight >= 600, cs.FontItalic, cs.Monospace
 	switch cs.WhiteSpace {
 	case css.WhiteSpacePre, css.WhiteSpacePreWrap:
 		i := 0
@@ -200,7 +200,7 @@ func (b *lineBuilder) text(id dom.NodeID, n *dom.Node) {
 					j++
 				}
 			}
-			b.word(owner, id, cs, data, i, j, measure(data[i:j], cs.FontSize, bold, mono), data[i] != ' ')
+			b.word(owner, id, cs, data, i, j, measure(data[i:j], cs.FontSize, bold, italic, mono), data[i] != ' ')
 			i = j
 		}
 	default:
@@ -220,7 +220,7 @@ func (b *lineBuilder) text(id dom.NodeID, n *dom.Node) {
 				b.space(cs)
 				sp = false
 			}
-			b.word(owner, id, cs, data, i, j, measure(data[i:j], cs.FontSize, bold, mono), true)
+			b.word(owner, id, cs, data, i, j, measure(data[i:j], cs.FontSize, bold, italic, mono), true)
 			i = j
 		}
 		if sp {
