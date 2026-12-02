@@ -402,6 +402,10 @@ func closesP(t dom.TagAtom) bool {
 	return false
 }
 
+func isTableStop(t dom.TagAtom) bool {
+	return t == dom.TagTable || t == dom.TagBody || t == dom.TagHTML || t == dom.TagHead
+}
+
 func isTableBoundary(t dom.TagAtom) bool {
 	switch t {
 	case dom.TagHTML, dom.TagBody, dom.TagHead, dom.TagTable, dom.TagTd, dom.TagTh, dom.TagCaption, dom.TagTemplate:
@@ -453,9 +457,9 @@ func (p *parser) implicitClose(tag dom.TagAtom) {
 	case dom.TagTd, dom.TagTh:
 		i = p.findIn(isT(dom.TagTd, dom.TagTh), func(t dom.TagAtom) bool { return t == dom.TagTr || isTableBoundary(t) })
 	case dom.TagTr:
-		i = p.findIn(isT(dom.TagTr), isTableBoundary)
+		i = p.findIn(isT(dom.TagTr), isTableStop)
 	case dom.TagThead, dom.TagTbody, dom.TagTfoot:
-		i = p.findIn(isT(dom.TagThead, dom.TagTbody, dom.TagTfoot), isTableBoundary)
+		i = p.findIn(isT(dom.TagThead, dom.TagTbody, dom.TagTfoot), isTableStop)
 	case dom.TagOption:
 		i = p.findIn(isT(dom.TagOption), func(t dom.TagAtom) bool { return t == dom.TagSelect || t == dom.TagOptgroup })
 	case dom.TagOptgroup:
