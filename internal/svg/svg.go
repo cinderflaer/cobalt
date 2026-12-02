@@ -35,7 +35,7 @@ var (
 	reDoctype   = regexp.MustCompile(`(?is)<!DOCTYPE[^>]*`)
 	reDoctypeKw = regexp.MustCompile(`(?i)\b(SYSTEM|PUBLIC)\b|\[`)
 	reBadTag    = regexp.MustCompile(`(?i)<\s*(image|feimage|use)[\s/>]`)
-	reHref      = regexp.MustCompile(`(?i)\b(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	reHref      = regexp.MustCompile(`(?i)\b(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))`)
 	reScript    = regexp.MustCompile(`(?is)<script\b[^>]*/>|<script\b.*?</script\s*>`)
 	reForeign   = regexp.MustCompile(`(?is)<foreignObject\b[^>]*/>|<foreignObject\b.*?</foreignObject\s*>`)
 	reCurrent   = regexp.MustCompile(`(?i)currentcolor`)
@@ -97,6 +97,9 @@ func validate(s string) error {
 		v := m[1]
 		if v == "" {
 			v = m[2]
+		}
+		if v == "" {
+			v = m[3]
 		}
 		v = strings.TrimSpace(v)
 		if v == "" || strings.HasPrefix(v, "#") {

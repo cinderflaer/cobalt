@@ -155,7 +155,8 @@ func TestSecurityRejections(t *testing.T) {
 		"href-js":     `<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><rect width="1" height="1"/></a></svg>`,
 		"href-cobalt": `<svg xmlns="http://www.w3.org/2000/svg"><a href="cobalt://x"><rect width="1" height="1"/></a></svg>`,
 		"href-proto":  `<svg xmlns="http://www.w3.org/2000/svg"><a href="//evil/x"><rect width="1" height="1"/></a></svg>`,
-		"href-ftp":    `<svg xmlns="http://www.w3.org/2000/svg"><a href='ftp://evil/x'><rect width="1" height="1"/></a></svg>`,
+		"href-ftp":      `<svg xmlns="http://www.w3.org/2000/svg"><a href='ftp://evil/x'><rect width="1" height="1"/></a></svg>`,
+		"href-unquoted": `<svg xmlns="http://www.w3.org/2000/svg"><a href=file:///etc/passwd><rect width="1" height="1"/></a></svg>`,
 	}
 	for name, s := range cases {
 		if _, _, _, err := RasterizeSVG([]byte(s), 10, 10, types.Color{}); err == nil {
