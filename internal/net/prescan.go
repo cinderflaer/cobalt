@@ -6,11 +6,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
-
-	"github.com/cinderflaer/cobalt/internal/types"
 )
-
-var _ = types.FetchRequest{}
 
 // Subresource is a discovered subresource URL.
 type Subresource struct {
@@ -41,7 +37,11 @@ func PreScanSubresources(htmlBytes []byte, baseURL string) []Subresource {
 		if !hasAttr {
 			continue
 		}
-		attrs := map[string]string{}
+		tag := string(name)
+		if tag != "base" && tag != "link" && tag != "img" {
+			continue
+		}
+		attrs := make(map[string]string, 4)
 		for {
 			k, v, more := z.TagAttr()
 			ks := strings.ToLower(string(k))
@@ -52,7 +52,7 @@ func PreScanSubresources(htmlBytes []byte, baseURL string) []Subresource {
 				break
 			}
 		}
-		switch string(name) {
+		switch tag {
 		case "base":
 			if !baseSeen && attrs["href"] != "" {
 				if b, err := url.Parse(strings.TrimSpace(attrs["href"])); err == nil {

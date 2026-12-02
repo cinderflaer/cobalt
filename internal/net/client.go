@@ -15,10 +15,14 @@ import (
 	"time"
 
 	"github.com/cinderflaer/cobalt/internal/config"
+	"github.com/cinderflaer/cobalt/internal/poison"
 	"github.com/cinderflaer/cobalt/internal/types"
 )
 
-var _ types.NetClient = (*Client)(nil)
+var (
+	_ types.NetClient = (*Client)(nil)
+	_ Poisoner        = (*poison.Engine)(nil)
+)
 
 const maxRedirects = 10
 
@@ -47,6 +51,7 @@ type ClientOption func(*clientOptions)
 func WithTransport(rt http.RoundTripper) ClientOption { return func(o *clientOptions) { o.rt = rt } }
 func WithTLSRootCAs(p *x509.CertPool) ClientOption    { return func(o *clientOptions) { o.rootCAs = p } }
 func WithPoisoner(p Poisoner) ClientOption            { return func(o *clientOptions) { o.poisoner = p } }
+func WithPoisonEngine(e *poison.Engine) ClientOption  { return func(o *clientOptions) { o.poisoner = e } }
 func WithDisableBackgroundDecoys() ClientOption       { return func(o *clientOptions) { o.noDecoys = true } }
 
 // NewClient builds a Client from cfg (nil → defaults).
@@ -60,7 +65,7 @@ func NewClient(cfg *config.Config, opts ...ClientOption) *Client {
 	}
 	c := &Client{cfg: cfg, identity: cfg.Firefox.ToIdentity(), jar: NewPartitionedJar(), poisoner: o.poisoner}
 	if c.poisoner == nil {
-		c.poisoner = &noopPoisoner{enabled: cfg.Poisoning.Enabled}
+		c.poisoner = poison.NewEngine(cfg.Poisoning, nil)
 	}
 	if o.rt != nil {
 		c.rt = o.rt
@@ -147,7 +152,7 @@ func (c *Client) Fetch(ctx context.Context, req *types.FetchRequest) (*types.Fet
 			reason = string(types.PoisonShortCircuit)
 		}
 		return &types.FetchResponse{URL: req.URL, StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)),
-			Headers: h, Body: body, ContentType: ctype, ShortCircuited: true, PoisonActions: []string{reason},
+			Headers: h, Body: body, ContentType: ctype, ShortCircuited: true, Poisoned: true, PoisonActions: []string{reason},
 			TotalMs: ms(time.Since(start))}, nil
 	}
 
@@ -261,9 +266,12 @@ func (c *Client) Fetch(ctx context.Context, req *types.FetchRequest) (*types.Fet
 			if ctype != "" {
 				h.Set("Content-Type", ctype)
 			}
-			return &types.FetchResponse{URL: next, StatusCode: status, Headers: h, Body: b, ContentType: ctype,
-				ShortCircuited: true, Poisoned: poisoned, PoisonActions: append(actions, reason),
-				TotalMs: ms(time.Since(start))}, nil
+			if reason == "" {
+				reason = string(types.PoisonShortCircuit)
+			}
+			return &types.FetchResponse{URL: next, StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)),
+				Headers: h, Body: b, ContentType: ctype, ShortCircuited: true, Poisoned: true,
+				PoisonActions: append(actions, reason), TotalMs: ms(time.Since(start))}, nil
 		}
 		if nu, acts, changed := p.ProcessURL(next); changed {
 			next, poisoned = nu, true
@@ -325,8 +333,13 @@ func (c *Client) FetchBatch(ctx context.Context, reqs []*types.FetchRequest) ([]
 	sem := make(chan struct{}, n)
 	var wg sync.WaitGroup
 	for i, r := range reqs {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			errs[i] = ctx.Err()
+			continue
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()

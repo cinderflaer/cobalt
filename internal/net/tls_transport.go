@@ -124,11 +124,12 @@ func (t *FirefoxTransport) dialTLS(ctx context.Context, addr string, h1Only bool
 	if err != nil {
 		return nil, err
 	}
-	uc := utls.UClient(raw, &utls.Config{
+	tlsCfg := &utls.Config{
 		ServerName:         host,
 		RootCAs:            t.rootCAs,
 		ClientSessionCache: t.sessions,
-	}, t.helloID)
+	}
+	var uc *utls.UConn
 	if h1Only {
 		spec, err := utls.UTLSIdToSpec(t.helloID)
 		if err != nil {
@@ -140,10 +141,13 @@ func (t *FirefoxTransport) dialTLS(ctx context.Context, addr string, h1Only bool
 				a.AlpnProtocols = []string{"http/1.1"}
 			}
 		}
+		uc = utls.UClient(raw, tlsCfg, utls.HelloCustom)
 		if err := uc.ApplyPreset(&spec); err != nil {
 			raw.Close()
 			return nil, err
 		}
+	} else {
+		uc = utls.UClient(raw, tlsCfg, t.helloID)
 	}
 	start := time.Now()
 	err = uc.HandshakeContext(ctx)
