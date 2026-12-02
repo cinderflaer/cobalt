@@ -89,6 +89,7 @@ func runBench(frame *app.Frame, rawURL string, viewportWidth float32) error {
 	fmt.Printf("    TLS:        %.2f ms\n", tm.TLSMs)
 	fmt.Printf("    TTFB:       %.2f ms\n", tm.TTFBMs)
 	fmt.Printf("    Parse:      %d us (%.3f ms)\n", tm.ParseUs, float64(tm.ParseUs)/1000.0)
+	fmt.Printf("    JS:         %d us (%.3f ms, %d scripts)\n", tm.ScriptUs, float64(tm.ScriptUs)/1000.0, tm.ScriptsExecuted)
 	fmt.Printf("    Style:      %d us (%.3f ms)\n", tm.StyleUs, float64(tm.StyleUs)/1000.0)
 	fmt.Printf("    Layout:     %d us (%.3f ms)\n", tm.LayoutUs, float64(tm.LayoutUs)/1000.0)
 	fmt.Printf("    Paint:      %d us (%.3f ms)\n", tm.PaintUs, float64(tm.PaintUs)/1000.0)

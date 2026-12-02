@@ -29,7 +29,7 @@ import (
 	"github.com/cinderflaer/cobalt/internal/types"
 )
 
-const testSearchURL = "https://html.duckduckgo.com/html/?q=%s"
+const testSearchURL = config.DefaultSearchURL
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -369,8 +369,8 @@ func TestNormalizeInput(t *testing.T) {
 		{"pkg.go.dev/net/http", "https://pkg.go.dev/net/http"},
 		{"localhost:8080", "http://localhost:8080"},
 		{"127.0.0.1:3000", "http://127.0.0.1:3000"},
-		{"golang gio ui", "https://html.duckduckgo.com/html/?q=golang+gio+ui"},
-		{"cats", "https://html.duckduckgo.com/html/?q=cats"},
+		{"golang gio ui", "https://search.brave.com/search?q=golang+gio+ui"},
+		{"cats", "https://search.brave.com/search?q=cats"},
 	}
 	for _, c := range cases {
 		if got := NormalizeInput(c.in, testSearchURL); got != c.want {
@@ -1958,4 +1958,166 @@ func TestEmbeddedPictureIconsDecodeAndTint(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestImageCacheSVGAndDataURI(t *testing.T) {
+	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><circle cx="16" cy="16" r="12" fill="#38bdf8"/></svg>`)
+	n := newMockNet()
+	n.pages["https://img.test/logo.svg"] = &types.FetchResponse{StatusCode: 200, Body: svgBytes}
+	ready := make(chan struct{}, 4)
+	c := NewImageCache(n, func() { ready <- struct{}{} })
+
+	// 1. Direct DecodeBytes on SVG bytes.
+	if _, sz, ok := c.DecodeBytes("inline-svg", svgBytes); !ok || sz.X != 32 || sz.Y != 32 {
+		t.Fatalf("DecodeBytes SVG: ok=%v sz=%v, want 32x32", ok, sz)
+	}
+
+	// 2. Async GetOrFetch of remote .svg URL.
+	if _, _, ok := c.GetOrFetch(context.Background(), "https://img.test/logo.svg"); ok {
+		t.Fatal("expected initial async miss for remote SVG")
+	}
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SVG fetch")
+	}
+	if _, sz, ok := c.GetOrFetch(context.Background(), "https://img.test/logo.svg"); !ok || sz.X != 32 || sz.Y != 32 {
+		t.Fatalf("GetOrFetch SVG: ok=%v sz=%v, want 32x32", ok, sz)
+	}
+
+	// 3. Synchronous data:image/svg+xml URI support.
+	dataURI := "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><rect width='24' height='24' fill='#ff0000'/></svg>"
+	if _, sz, ok := c.GetOrFetch(context.Background(), dataURI); !ok || sz.X != 24 || sz.Y != 24 {
+		t.Fatalf("GetOrFetch data:image/svg+xml: ok=%v sz=%v, want 24x24", ok, sz)
+	}
+}
+
+func TestViewportModernDrawOpsAndHitVideo(t *testing.T) {
+	c := NewImageCache(nil, nil)
+	v := NewViewportWidget(c)
+	th := NewUITheme()
+	pngBytes := testPNG(t)
+
+	tab := &Tab{
+		ID: 1,
+		Page: types.PageState{
+			URL:   "https://video.test/watch?v=dQw4w9WgXcQ",
+			Title: "Demo Video",
+			DisplayList: types.DisplayList{
+				ContentWidth:  800,
+				ContentHeight: 600,
+				Background:    types.Color{R: 15, G: 23, B: 42, A: 255},
+				Commands: []types.DrawCmd{
+					{
+						Op:            types.DrawBoxShadow,
+						Rect:          types.Rect{X: 20, Y: 20, W: 200, H: 100},
+						Radius:        12,
+						Color:         types.Color{R: 0, G: 0, B: 0, A: 140},
+						ShadowOffsetX: 0, ShadowOffsetY: 6, ShadowBlur: 16, ShadowSpread: 2,
+					},
+					{
+						Op:            types.DrawLinearGradient,
+						Rect:          types.Rect{X: 20, Y: 20, W: 200, H: 100},
+						Radius:        9999, // Verify unclamped huge radii never panic or distort.
+						GradientAngle: 135,
+						GradientStops: []types.GradientStop{
+							{Color: types.Color{R: 37, G: 99, B: 235, A: 255}, Pos: 0},
+							{Color: types.Color{R: 219, G: 39, B: 119, A: 255}, Pos: 1},
+						},
+					},
+					{
+						Op:            types.DrawBoxShadow,
+						Rect:          types.Rect{X: 20, Y: 20, W: 200, H: 100},
+						Radius:        12,
+						Color:         types.Color{R: 0, G: 0, B: 0, A: 120},
+						ShadowOffsetX: 0, ShadowOffsetY: 2, ShadowBlur: 8, ShadowInset: true,
+					},
+					{
+						Op: types.DrawImage, Rect: types.Rect{X: 240, Y: 20, W: 160, H: 90},
+						Radius: 10, ImageBytes: pngBytes, ImageFit: "cover",
+					},
+					{
+						Op: types.DrawImage, Rect: types.Rect{X: 240, Y: 120, W: 80, H: 40},
+						ImageBytes: pngBytes, ImageFit: "none", ImageRepeat: "repeat",
+					},
+				},
+				HitRegions: []types.HitRegion{
+					{
+						ID:       "video-1",
+						Kind:     types.HitVideo,
+						Rect:     types.Rect{X: 20, Y: 160, W: 320, H: 180},
+						MediaURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+						Label:    "Play Demo Video",
+					},
+				},
+			},
+		},
+	}
+
+	var playedURL, playedTitle string
+	cb := ViewportCallbacks{
+		OnPlayMedia: func(mediaURL, title string) {
+			playedURL, playedTitle = mediaURL, title
+		},
+	}
+
+	// Render with router to simulate pointer hover + click on HitVideo.
+	var r input.Router
+	gtx := newGtx(800, 600, unitMetric)
+	gtx.Source = r.Source()
+	v.Layout(gtx, th, tab, cb)
+	r.Frame(gtx.Ops)
+
+	if len(v.gradCache) != 1 {
+		t.Fatalf("expected 1 cached gradient texture, got %d", len(v.gradCache))
+	}
+
+	// Move over HitVideo -> populates HoverVideoURL preview pill.
+	r.Queue(pointer.Event{Kind: pointer.Move, Position: f32.Pt(100, 220)})
+	gtx = newGtx(800, 600, unitMetric)
+	gtx.Source = r.Source()
+	v.Layout(gtx, th, tab, cb)
+	r.Frame(gtx.Ops)
+	if tab.HoverVideoURL != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" {
+		t.Fatalf("HoverVideoURL = %q, want video URL", tab.HoverVideoURL)
+	}
+
+	// Click on HitVideo -> invokes OnPlayMedia.
+	r.Queue(pointer.Event{Kind: pointer.Press, Buttons: pointer.ButtonPrimary, Position: f32.Pt(100, 220)})
+	gtx = newGtx(800, 600, unitMetric)
+	gtx.Source = r.Source()
+	v.Layout(gtx, th, tab, cb)
+	if playedURL != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" || playedTitle != "Play Demo Video" {
+		t.Fatalf("OnPlayMedia got (%q, %q), want watch URL + label", playedURL, playedTitle)
+	}
+
+	// Verify transient media status banner renders cleanly.
+	tab.MediaStatus = "▶ Playing in mpv: Play Demo Video"
+	tab.MediaStatusUntil = time.Now().Add(3 * time.Second)
+	v.Layout(newGtx(800, 600, unitMetric), th, tab, cb)
+}
+
+func TestAboutPageIncludesJSTimings(t *testing.T) {
+	p := NewPagesWidget()
+	th := NewUITheme()
+	dims := p.Layout(
+		newGtx(900, 700, unitMetric), th, RouteAbout,
+		config.Default().Firefox.ToIdentity(),
+		types.PoisonStats{}, nil, nil,
+		types.PageTimings{TotalMs: 12.5, ParseUs: 400, ScriptUs: 1250, ScriptsExecuted: 3, StyleUs: 300, LayoutUs: 500, PaintUs: 20},
+		PagesCallbacks{},
+	)
+	if dims.Size.X == 0 || dims.Size.Y == 0 {
+		t.Fatalf("cobalt://about failed to lay out with JS timings")
+	}
+}
+
+func TestClampRadiusBounds(t *testing.T) {
+	r := image.Rect(0, 0, 120, 24)
+	if got := clampRadius(r, 9999); got != 12 {
+		t.Fatalf("clampRadius(120x24, 9999) = %d, want 12", got)
+	}
+	if got := clampRadius(r, -5); got != 0 {
+		t.Fatalf("clampRadius(120x24, -5) = %d, want 0", got)
+	}
 }

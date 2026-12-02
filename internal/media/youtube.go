@@ -703,7 +703,7 @@ func writeCard(b *strings.Builder, v ytVideo) {
 const ytStyle = `body{margin:0;padding:0;background:#0f0f0f;color:#f1f1f1;font-family:sans-serif;font-size:15px;line-height:1.5;}
 a{color:#3ea6ff;text-decoration:none;}a:hover{text-decoration:underline;}
 .yt-header{background:linear-gradient(180deg,#181818,#0f0f0f);border-bottom:1px solid #272727;padding:12px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
-.yt-brand{display:inline-block;padding:4px 12px;background:linear-gradient(135deg,#ff1a1a,#cc0000);color:#ffffff;border-radius:8px;font-size:16px;font-weight:bold;box-shadow:0 2px 6px rgba(255,0,0,0.3);}
+.yt-brand{display:inline-block;white-space:nowrap;flex-shrink:0;padding:5px 14px;background:linear-gradient(135deg,#ff1a1a,#cc0000);color:#ffffff;border-radius:8px;font-size:16px;font-weight:bold;box-shadow:0 2px 6px rgba(255,0,0,0.3);}
 .yt-search{display:flex;gap:8px;flex:1;max-width:620px;margin:0 auto;}
 .yt-search input[type=text]{flex:1;min-width:180px;padding:8px 14px;background:#121212;color:#f1f1f1;border:1px solid #303030;border-radius:20px;font-size:14px;}
 .yt-search input[type=submit]{padding:8px 16px;background:#272727;color:#f1f1f1;border:1px solid #303030;border-radius:20px;font-size:14px;font-weight:bold;}

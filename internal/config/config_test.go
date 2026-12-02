@@ -50,8 +50,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.UI.Theme != "dark" {
 		t.Fatalf("expected dark theme by default, got %q", cfg.UI.Theme)
 	}
-	if !strings.Contains(cfg.UI.SearchURL, "%s") {
-		t.Fatalf("expected SearchURL placeholder %%s, got %q", cfg.UI.SearchURL)
+	if cfg.UI.SearchURL != DefaultSearchURL || !strings.Contains(cfg.UI.SearchURL, "search.brave.com") || !strings.Contains(cfg.UI.SearchURL, "%s") {
+		t.Fatalf("expected Brave Search DefaultSearchURL with %%s, got %q", cfg.UI.SearchURL)
 	}
 
 	if !cfg.JS.Enabled || cfg.JS.PageBudgetMs != 150 || cfg.JS.ScriptTimeoutMs != 50 || cfg.JS.MaxExternalScripts != 16 {

@@ -118,11 +118,26 @@ func FillRect(ops *op.Ops, rect image.Rectangle, col color.NRGBA) {
 	paint.PaintOp{}.Add(ops)
 }
 
+func clampRadius(rect image.Rectangle, radiusPx int) int {
+	if radiusPx <= 0 {
+		return 0
+	}
+	maxR := rect.Dx() / 2
+	if hy := rect.Dy() / 2; hy < maxR {
+		maxR = hy
+	}
+	if radiusPx > maxR {
+		return maxR
+	}
+	return radiusPx
+}
+
 // FillRRect paints a solid rounded rectangle.
 func FillRRect(ops *op.Ops, rect image.Rectangle, radiusPx int, col color.NRGBA) {
 	if rect.Empty() || col.A == 0 {
 		return
 	}
+	radiusPx = clampRadius(rect, radiusPx)
 	if radiusPx <= 0 {
 		FillRect(ops, rect, col)
 		return
@@ -137,6 +152,7 @@ func StrokeRRect(ops *op.Ops, rect image.Rectangle, radiusPx int, widthPx float3
 	if rect.Empty() || widthPx <= 0 || col.A == 0 {
 		return
 	}
+	radiusPx = clampRadius(rect, radiusPx)
 	rr := clip.UniformRRect(rect, radiusPx)
 	paint.FillShape(ops, col, clip.Stroke{
 		Path:  rr.Path(ops),
@@ -149,6 +165,7 @@ func FillGradientRRect(ops *op.Ops, rect image.Rectangle, radiusPx int, topCol, 
 	if rect.Empty() {
 		return
 	}
+	radiusPx = clampRadius(rect, radiusPx)
 	var stack clip.Stack
 	if radiusPx > 0 {
 		stack = clip.UniformRRect(rect, radiusPx).Push(ops)

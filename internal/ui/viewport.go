@@ -2,8 +2,10 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"net/url"
 	"strings"
 	"time"
@@ -27,8 +29,19 @@ import (
 type ViewportCallbacks struct {
 	OnNavigate   func(rawURL string)
 	OnSubmitForm func(action, method string, values map[string]string)
+	OnPlayMedia  func(mediaURL, title string)
 	OnReload     func()
 	OnInvalidate func()
+}
+
+const (
+	maxGradientCacheEntries = 64
+	maxImageTilesPerAxis    = 64
+)
+
+type cachedGradient struct {
+	op   paint.ImageOp
+	size image.Point
 }
 
 // ViewportWidget renders a DisplayList and handles page interaction.
@@ -38,11 +51,17 @@ type ViewportWidget struct {
 	lastScroll time.Time
 	hoverEdge  bool
 	hoverID    string
+
+	gradCache map[string]cachedGradient
+	gradOrder []string
 }
 
 // NewViewportWidget creates a viewport using imgCache for images.
 func NewViewportWidget(imgCache *ImageCache) *ViewportWidget {
-	return &ViewportWidget{imgCache: imgCache}
+	return &ViewportWidget{
+		imgCache:  imgCache,
+		gradCache: make(map[string]cachedGradient, 16),
+	}
 }
 
 // ClampScroll limits scrollY to [0, contentHeight-viewportHeight].
@@ -181,16 +200,28 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 		switch pe.Kind {
 		case pointer.Leave:
 			tab.HoverURL = ""
+			tab.HoverVideoURL = ""
 			v.hoverEdge = false
 		case pointer.Scroll:
 			page.ScrollY += pe.Scroll.Y / scale
 			scrolled = true
 		case pointer.Move, pointer.Enter:
 			v.hoverEdge = pe.Position.X > float32(size.X)-24*scale
-			if r := HitTest(dl.HitRegions, cx, cy); r != nil && r.Kind == types.HitLink {
-				tab.HoverURL = r.Href
+			if r := HitTest(dl.HitRegions, cx, cy); r != nil {
+				switch r.Kind {
+				case types.HitLink:
+					tab.HoverURL = r.Href
+					tab.HoverVideoURL = ""
+				case types.HitVideo:
+					tab.HoverURL = ""
+					tab.HoverVideoURL = r.MediaURL
+				default:
+					tab.HoverURL = ""
+					tab.HoverVideoURL = ""
+				}
 			} else {
 				tab.HoverURL = ""
+				tab.HoverVideoURL = ""
 			}
 			invalidate()
 		case pointer.Press:
@@ -207,6 +238,15 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 					if target := ResolveRelativeURL(page.URL, r.Href); AllowPageInitiatedNavigation(page.URL, target) {
 						cb.OnNavigate(target)
 					}
+				}
+			case types.HitVideo:
+				page.FocusedInputID = ""
+				if cb.OnPlayMedia != nil && r.MediaURL != "" {
+					title := strings.TrimSpace(r.Label)
+					if title == "" {
+						title = strings.TrimSpace(page.Title)
+					}
+					cb.OnPlayMedia(r.MediaURL, title)
 				}
 			case types.HitInput, types.HitTextarea:
 				page.FocusedInputID = r.ID
@@ -331,7 +371,7 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 		key.InputHintOp{Tag: v, Hint: key.HintAny}.Add(ops)
 	}
 	cursorSet := false
-	if tab.HoverURL != "" {
+	if tab.HoverURL != "" || tab.HoverVideoURL != "" {
 		pointer.CursorPointer.Add(ops)
 		cursorSet = true
 	}
@@ -380,7 +420,17 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 			}
 			continue
 		}
-		if cmd.Rect.Y+cmd.Rect.H < top || cmd.Rect.Y > bot {
+		cmdTop := cmd.Rect.Y
+		cmdBot := cmd.Rect.Y + cmd.Rect.H
+		if cmd.Op == types.DrawBoxShadow && !cmd.ShadowInset {
+			extra := float32(math.Abs(float64(cmd.ShadowOffsetY))) + cmd.ShadowBlur
+			if cmd.ShadowSpread > 0 {
+				extra += cmd.ShadowSpread
+			}
+			cmdTop -= extra
+			cmdBot += extra
+		}
+		if cmdBot < top || cmdTop > bot {
 			continue
 		}
 		col := ToNRGBA(cmd.Color)
@@ -406,6 +456,10 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 			p.MoveTo(f32.Pt(float32(r.Min.X), float32(r.Min.Y)))
 			p.LineTo(f32.Pt(float32(r.Max.X), float32(r.Max.Y)))
 			paint.FillShape(ops, col, clip.Stroke{Path: p.End(), Width: bw * scale}.Op())
+		case types.DrawBoxShadow:
+			v.drawBoxShadow(ops, cmd, r, scale)
+		case types.DrawLinearGradient:
+			v.drawLinearGradient(ops, cmd, r, scale)
 		case types.DrawText:
 			v.drawText(gtx, th, cmd, r, scale)
 		case types.DrawImage:
@@ -470,7 +524,7 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 			a := clip.Rect(r).Push(ops)
 			pointer.CursorPointer.Add(ops)
 			a.Pop()
-		case types.HitLink, types.HitButton, types.HitSubmit:
+		case types.HitLink, types.HitButton, types.HitSubmit, types.HitVideo:
 			a := clip.Rect(r).Push(ops)
 			pointer.CursorPointer.Add(ops)
 			a.Pop()
@@ -504,11 +558,20 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 		}
 	}
 
-	// Hover URL pill.
-	if tab.HoverURL != "" && th != nil {
-		label := ResolveRelativeURL(page.URL, tab.HoverURL)
-		if len(label) > 90 {
-			label = label[:89] + "…"
+	// Hover URL or Video preview pill (bottom-left).
+	if th != nil && (tab.HoverVideoURL != "" || tab.HoverURL != "") {
+		var label string
+		borderCol := ColorDivider
+		textCol := ColorTextSecondary
+		if tab.HoverVideoURL != "" {
+			label = "▶ Play in mpv: " + tab.HoverVideoURL
+			borderCol = ColorAccent
+			textCol = ColorTextPrimary
+		} else {
+			label = ResolveRelativeURL(page.URL, tab.HoverURL)
+		}
+		if rLabel := []rune(label); len(rLabel) > 96 {
+			label = string(rLabel[:95]) + "…"
 		}
 		w := int((textWidthApprox(label) + 16) * scale)
 		if w > size.X-px(16) {
@@ -517,9 +580,44 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 		h := px(24)
 		r := image.Rect(px(8), size.Y-px(8)-h, px(8)+w, size.Y-px(8))
 		FillRRect(ops, r, px(6), ColorSidebarTop)
-		StrokeRRect(ops, r, px(6), 1, ColorDivider)
-		defer clip.Rect(r).Push(ops).Pop()
-		v.drawLabel(gtx, th, label, 11, 400, false, false, ColorTextSecondary, text.Start, image.Rect(r.Min.X+px(8), r.Min.Y+px(5), r.Max.X, r.Max.Y))
+		StrokeRRect(ops, r, px(6), 1, borderCol)
+		st := clip.Rect(r).Push(ops)
+		v.drawLabel(gtx, th, label, 11, 400, false, false, textCol, text.Start, image.Rect(r.Min.X+px(8), r.Min.Y+px(5), r.Max.X, r.Max.Y))
+		st.Pop()
+	}
+
+	// Transient media launch/error status banner (bottom-right).
+	if th != nil && tab.MediaStatus != "" {
+		if !tab.MediaStatusUntil.IsZero() && !gtx.Now.Before(tab.MediaStatusUntil) {
+			tab.MediaStatus = ""
+			tab.MediaStatusErr = false
+		} else {
+			label := tab.MediaStatus
+			if rLabel := []rune(label); len(rLabel) > 84 {
+				label = string(rLabel[:83]) + "…"
+			}
+			w := int((textWidthApprox(label) + 20) * scale)
+			if w > size.X-px(16) {
+				w = size.X - px(16)
+			}
+			h := px(28)
+			r := image.Rect(size.X-px(10)-w, size.Y-px(10)-h, size.X-px(10), size.Y-px(10))
+			bgCol := ColorSidebarTop
+			bdCol := ColorSuccess
+			fgCol := ColorTextPrimary
+			if tab.MediaStatusErr {
+				bdCol = ColorDanger
+				fgCol = ColorDanger
+			}
+			FillRRect(ops, r, px(8), bgCol)
+			StrokeRRect(ops, r, px(8), 1.2, bdCol)
+			st := clip.Rect(r).Push(ops)
+			v.drawLabel(gtx, th, label, 12, 500, false, false, fgCol, text.Start, image.Rect(r.Min.X+px(10), r.Min.Y+px(6), r.Max.X-px(8), r.Max.Y))
+			st.Pop()
+			if !tab.MediaStatusUntil.IsZero() {
+				gtx.Execute(op.InvalidateCmd{At: tab.MediaStatusUntil})
+			}
+		}
 	}
 	return layout.Dimensions{Size: size}
 }
@@ -613,6 +711,275 @@ func maxInt(a, b int) int {
 	return b
 }
 
+func (v *ViewportWidget) drawBoxShadow(ops *op.Ops, cmd *types.DrawCmd, r image.Rectangle, scale float32) {
+	if r.Empty() || cmd.Color.A == 0 {
+		return
+	}
+	col := ToNRGBA(cmd.Color)
+	ox := int(math.Round(float64(cmd.ShadowOffsetX * scale)))
+	oy := int(math.Round(float64(cmd.ShadowOffsetY * scale)))
+	spread := int(math.Round(float64(cmd.ShadowSpread * scale)))
+	blur := float64(cmd.ShadowBlur * scale)
+	if blur < 0 {
+		blur = 0
+	}
+	if blur > 120 {
+		blur = 120
+	}
+	rad := int(math.Round(float64(cmd.Radius * scale)))
+	if rad < 0 {
+		rad = 0
+	}
+
+	if cmd.ShadowInset {
+		var st clip.Stack
+		if rad > 0 {
+			st = clip.UniformRRect(r, minInt(rad, minInt(r.Dx(), r.Dy())/2)).Push(ops)
+		} else {
+			st = clip.Rect(r).Push(ops)
+		}
+		defer st.Pop()
+
+		strokeRect := image.Rect(r.Min.X+ox, r.Min.Y+oy, r.Max.X+ox, r.Max.Y+oy)
+		maxW := float32(maxInt(spread, 0)) + float32(blur)*0.75
+		if maxW < 1.5 {
+			maxW = 1.5
+		}
+		layers := 4
+		if blur < 1 {
+			layers = 1
+		}
+		maxAlpha := float64(col.A) / 255.0 * 0.55
+		prev := 0.0
+		for i := layers - 1; i >= 0; i-- {
+			t := 0.0
+			if layers > 1 {
+				t = float64(i) / float64(layers-1)
+			}
+			w := maxW * (0.25 + 0.75*float32(t))
+			target := maxAlpha * math.Exp(-2.6*t*t)
+			if target <= prev {
+				continue
+			}
+			a := (target - prev) / (1.0 - prev)
+			prev = target
+			alphaU8 := uint8(math.Round(a * 255.0))
+			if alphaU8 == 0 {
+				continue
+			}
+			StrokeRRect(ops, strokeRect, rad, w*2, WithAlpha(col, alphaU8))
+		}
+		return
+	}
+
+	base := image.Rect(r.Min.X+ox-spread, r.Min.Y+oy-spread, r.Max.X+ox+spread, r.Max.Y+oy+spread)
+	if base.Empty() {
+		return
+	}
+	baseRad := rad + spread
+	if baseRad < 0 {
+		baseRad = 0
+	}
+	if blur < 1 {
+		FillRRect(ops, base, minInt(baseRad, minInt(base.Dx(), base.Dy())/2), col)
+		return
+	}
+
+	layers := int(math.Round(blur / 2.0))
+	if layers < 5 {
+		layers = 5
+	}
+	if layers > 10 {
+		layers = 10
+	}
+	maxAlpha := float64(col.A) / 255.0 * 0.85
+	prev := 0.0
+	for i := layers - 1; i >= 0; i-- {
+		t := float64(i) / float64(layers-1)
+		expPx := int(math.Round(blur * 0.85 * t))
+		target := maxAlpha * math.Exp(-2.8*t*t)
+		if target <= prev {
+			continue
+		}
+		a := (target - prev) / (1.0 - prev)
+		prev = target
+		alphaU8 := uint8(math.Round(a * 255.0))
+		if alphaU8 == 0 {
+			continue
+		}
+		layerRect := image.Rect(base.Min.X-expPx, base.Min.Y-expPx, base.Max.X+expPx, base.Max.Y+expPx)
+		layerRad := baseRad + expPx
+		maxRad := minInt(layerRect.Dx(), layerRect.Dy()) / 2
+		if layerRad > maxRad {
+			layerRad = maxRad
+		}
+		FillRRect(ops, layerRect, layerRad, WithAlpha(col, alphaU8))
+	}
+}
+
+func (v *ViewportWidget) drawLinearGradient(ops *op.Ops, cmd *types.DrawCmd, r image.Rectangle, scale float32) {
+	stops := cmd.GradientStops
+	if len(stops) == 0 || r.Empty() {
+		return
+	}
+	rad := int(math.Round(float64(cmd.Radius * scale)))
+	if rad < 0 {
+		rad = 0
+	}
+	if len(stops) == 1 {
+		FillRRect(ops, r, minInt(rad, minInt(r.Dx(), r.Dy())/2), ToNRGBA(stops[0].Color))
+		return
+	}
+
+	ang := math.Mod(float64(cmd.GradientAngle), 360.0)
+	if ang < 0 {
+		ang += 360.0
+	}
+	tw, th := 64, 64
+	aspect := float64(r.Dx()) / float64(r.Dy())
+	if aspect < 0.125 {
+		aspect = 0.125
+	}
+	if aspect > 8.0 {
+		aspect = 8.0
+	}
+	aspectBucket := int(math.Round(aspect * 8.0))
+
+	switch {
+	case ang < 0.25 || math.Abs(ang-180.0) < 0.25 || math.Abs(ang-360.0) < 0.25:
+		tw, th = 1, 64
+		aspectBucket = 0
+	case math.Abs(ang-90.0) < 0.25 || math.Abs(ang-270.0) < 0.25:
+		tw, th = 64, 1
+		aspectBucket = 0
+	}
+
+	var kb strings.Builder
+	fmt.Fprintf(&kb, "%d:%d:%dx%d", int(math.Round(ang*2)), aspectBucket, tw, th)
+	for _, st := range stops {
+		fmt.Fprintf(&kb, "|%02x%02x%02x%02x@%d", st.Color.R, st.Color.G, st.Color.B, st.Color.A, int(math.Round(float64(st.Pos)*1000)))
+	}
+	key := kb.String()
+
+	if v.gradCache == nil {
+		v.gradCache = make(map[string]cachedGradient, 16)
+	}
+	cg, ok := v.gradCache[key]
+	if !ok {
+		effAspect := aspect
+		if aspectBucket > 0 {
+			effAspect = float64(aspectBucket) / 8.0
+		}
+		img := renderLinearGradientImage(tw, th, ang, effAspect, stops)
+		cg = cachedGradient{op: paint.NewImageOp(img), size: img.Bounds().Size()}
+		if len(v.gradOrder) >= maxGradientCacheEntries {
+			delete(v.gradCache, v.gradOrder[0])
+			v.gradOrder = v.gradOrder[1:]
+		}
+		v.gradCache[key] = cg
+		v.gradOrder = append(v.gradOrder, key)
+	}
+
+	var st clip.Stack
+	if rad > 0 {
+		st = clip.UniformRRect(r, minInt(rad, minInt(r.Dx(), r.Dy())/2)).Push(ops)
+	} else {
+		st = clip.Rect(r).Push(ops)
+	}
+	defer st.Pop()
+
+	sx := float32(r.Dx()) / float32(cg.size.X)
+	sy := float32(r.Dy()) / float32(cg.size.Y)
+	aff := f32.Affine2D{}.Scale(f32.Pt(0, 0), f32.Pt(sx, sy)).
+		Offset(f32.Pt(float32(r.Min.X), float32(r.Min.Y)))
+	defer op.Affine(aff).Push(ops).Pop()
+	cg.op.Add(ops)
+	paint.PaintOp{}.Add(ops)
+}
+
+func renderLinearGradientImage(w, h int, angleDeg, aspect float64, stops []types.GradientStop) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	rad := angleDeg * math.Pi / 180.0
+	// CSS linear-gradient angle: 0deg = to top, 90deg = to right, 180deg = to bottom.
+	dx := math.Sin(rad)
+	dy := -math.Cos(rad)
+	boxW := aspect
+	boxH := 1.0
+	gradLen := math.Abs(boxW*dx) + math.Abs(boxH*dy)
+	if gradLen < 1e-6 {
+		gradLen = 1
+	}
+
+	for y := 0; y < h; y++ {
+		ny := 0.0
+		if h > 1 {
+			ny = float64(y)/float64(h-1) - 0.5
+		}
+		py := ny * boxH
+		for x := 0; x < w; x++ {
+			nx := 0.0
+			if w > 1 {
+				nx = float64(x)/float64(w-1) - 0.5
+			}
+			px := nx * boxW
+			t := (px*dx+py*dy)/gradLen + 0.5
+			if t < 0 {
+				t = 0
+			} else if t > 1 {
+				t = 1
+			}
+			pr, pg, pb, pa := sampleGradientStopsPremul(stops, float32(t))
+			// Subtle deterministic dither to prevent 8-bit banding.
+			hval := uint32(x*374761393+y*668265263) ^ uint32(x*y*1274126177)
+			hval = (hval ^ (hval >> 13)) * 1274126177
+			d := (float64(hval&255)/255.0 - 0.5) * 0.9
+			a8 := clampU8(pa*255.0 + d*0.5)
+			r8 := clampU8(pr*255.0 + d)
+			g8 := clampU8(pg*255.0 + d)
+			b8 := clampU8(pb*255.0 + d)
+			if r8 > a8 {
+				r8 = a8
+			}
+			if g8 > a8 {
+				g8 = a8
+			}
+			if b8 > a8 {
+				b8 = a8
+			}
+			img.SetRGBA(x, y, color.RGBA{R: r8, G: g8, B: b8, A: a8})
+		}
+	}
+	return img
+}
+
+func sampleGradientStopsPremul(stops []types.GradientStop, t float32) (r, g, b, a float64) {
+	premul := func(c types.Color) (float64, float64, float64, float64) {
+		af := float64(c.A) / 255.0
+		return float64(c.R) / 255.0 * af, float64(c.G) / 255.0 * af, float64(c.B) / 255.0 * af, af
+	}
+	if t <= stops[0].Pos {
+		return premul(stops[0].Color)
+	}
+	last := stops[len(stops)-1]
+	if t >= last.Pos {
+		return premul(last.Color)
+	}
+	for i := 0; i < len(stops)-1; i++ {
+		s0, s1 := stops[i], stops[i+1]
+		if t <= s1.Pos {
+			span := s1.Pos - s0.Pos
+			if span <= 1e-6 {
+				return premul(s1.Color)
+			}
+			f := float64((t - s0.Pos) / span)
+			r0, g0, b0, a0 := premul(s0.Color)
+			r1, g1, b1, a1 := premul(s1.Color)
+			return r0 + (r1-r0)*f, g0 + (g1-g0)*f, b0 + (b1-b0)*f, a0 + (a1-a0)*f
+		}
+	}
+	return premul(last.Color)
+}
+
 func (v *ViewportWidget) drawImage(gtx layout.Context, th *UITheme, cmd *types.DrawCmd, r image.Rectangle, scale float32) {
 	var (
 		imgOp paint.ImageOp
@@ -627,12 +994,104 @@ func (v *ViewportWidget) drawImage(gtx layout.Context, th *UITheme, cmd *types.D
 		}
 	}
 	if ok && sz.X > 0 && sz.Y > 0 && r.Dx() > 0 && r.Dy() > 0 {
-		defer clip.Rect(r).Push(gtx.Ops).Pop()
-		aff := f32.Affine2D{}.Scale(f32.Pt(0, 0), f32.Pt(float32(r.Dx())/float32(sz.X), float32(r.Dy())/float32(sz.Y))).
-			Offset(f32.Pt(float32(r.Min.X), float32(r.Min.Y)))
-		defer op.Affine(aff).Push(gtx.Ops).Pop()
-		imgOp.Add(gtx.Ops)
-		paint.PaintOp{}.Add(gtx.Ops)
+		rad := int(math.Round(float64(cmd.Radius * scale)))
+		var st clip.Stack
+		if rad > 0 {
+			st = clip.UniformRRect(r, minInt(rad, minInt(r.Dx(), r.Dy())/2)).Push(gtx.Ops)
+		} else {
+			st = clip.Rect(r).Push(gtx.Ops)
+		}
+		defer st.Pop()
+
+		rw, rh := float32(r.Dx()), float32(r.Dy())
+		sw, sh := float32(sz.X), float32(sz.Y)
+		fit := strings.ToLower(strings.TrimSpace(cmd.ImageFit))
+		rep := strings.ToLower(strings.TrimSpace(cmd.ImageRepeat))
+
+		var drawW, drawH float32
+		switch fit {
+		case "cover":
+			s := rw / sw
+			if rh/sh > s {
+				s = rh / sh
+			}
+			drawW, drawH = sw*s, sh*s
+		case "contain":
+			s := rw / sw
+			if rh/sh < s {
+				s = rh / sh
+			}
+			drawW, drawH = sw*s, sh*s
+		case "none":
+			drawW, drawH = sw*scale, sh*scale
+		case "fill":
+			drawW, drawH = rw, rh
+		default:
+			if rep != "" {
+				// CSS background-image with background-size: auto draws at natural size.
+				drawW, drawH = sw*scale, sh*scale
+			} else {
+				drawW, drawH = rw, rh
+			}
+		}
+		if drawW <= 0 || drawH <= 0 {
+			return
+		}
+
+		posX, posY := cmd.ImagePosX, cmd.ImagePosY
+		if rep == "" && posX == 0 && posY == 0 && (fit == "cover" || fit == "contain" || fit == "none") {
+			posX, posY = 0.5, 0.5
+		}
+		ox := float32(r.Min.X) + (rw-drawW)*posX
+		oy := float32(r.Min.Y) + (rh-drawH)*posY
+		sx, sy := drawW/sw, drawH/sh
+
+		paintAt := func(px, py float32) {
+			aff := f32.Affine2D{}.Scale(f32.Pt(0, 0), f32.Pt(sx, sy)).Offset(f32.Pt(px, py))
+			t := op.Affine(aff).Push(gtx.Ops)
+			imgOp.Add(gtx.Ops)
+			paint.PaintOp{}.Add(gtx.Ops)
+			t.Pop()
+		}
+
+		switch rep {
+		case "repeat", "repeat-x", "repeat-y":
+			startX, endX := ox, ox+1
+			if rep == "repeat" || rep == "repeat-x" {
+				if drawW >= 1 {
+					startX = ox + float32(math.Floor(float64(float32(r.Min.X)-ox)/float64(drawW)))*drawW
+					endX = float32(r.Max.X)
+				}
+			}
+			startY, endY := oy, oy+1
+			if rep == "repeat" || rep == "repeat-y" {
+				if drawH >= 1 {
+					startY = oy + float32(math.Floor(float64(float32(r.Min.Y)-oy)/float64(drawH)))*drawH
+					endY = float32(r.Max.Y)
+				}
+			}
+			stepX := drawW
+			if rep == "repeat-y" {
+				stepX = endX - startX + 1
+			}
+			stepY := drawH
+			if rep == "repeat-x" {
+				stepY = endY - startY + 1
+			}
+			if stepX < 1 {
+				stepX = 1
+			}
+			if stepY < 1 {
+				stepY = 1
+			}
+			for y, ny := startY, 0; y < endY && ny < maxImageTilesPerAxis; y, ny = y+stepY, ny+1 {
+				for x, nx := startX, 0; x < endX && nx < maxImageTilesPerAxis; x, nx = x+stepX, nx+1 {
+					paintAt(x, y)
+				}
+			}
+		default:
+			paintAt(ox, oy)
+		}
 		return
 	}
 	StrokeRRect(gtx.Ops, r, 2, 1, color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0x60})

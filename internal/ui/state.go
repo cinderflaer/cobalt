@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cinderflaer/cobalt/internal/config"
+	"github.com/cinderflaer/cobalt/internal/dom"
 	"github.com/cinderflaer/cobalt/internal/types"
 )
 
@@ -249,18 +250,25 @@ func DefaultPinsPath() string {
 
 // Tab holds a single browser tab's navigation history, page state, and active load tracking.
 type Tab struct {
-	ID           int
-	Pinned       bool
-	Page         types.PageState
-	History      []string
-	HistoryIndex int
-	LoadProgress float32
-	HoverURL     string
+	ID            int
+	Pinned        bool
+	Page          types.PageState
+	History       []string
+	HistoryIndex  int
+	LoadProgress  float32
+	HoverURL      string
+	HoverVideoURL string
+
+	// Transient media player launch/error notification pill.
+	MediaStatus      string
+	MediaStatusErr   bool
+	MediaStatusUntil time.Time
 
 	// Cached document source for fast debounced re-layout on window resize / sidebar toggle.
-	RawHTML  []byte
-	BaseURL  string
-	CSSCache map[string][]byte
+	RawHTML   []byte
+	ParsedDoc *dom.Document
+	BaseURL   string
+	CSSCache  map[string][]byte
 
 	// Async load coordination.
 	LoadSeq    uint64
@@ -734,6 +742,10 @@ func (s *BrowserState) NavigateTab(tab *Tab, rawInput string, pushHistory bool) 
 	tab.CancelActiveLoad()
 	tab.LoadSeq++
 	tab.HoverURL = ""
+	tab.HoverVideoURL = ""
+	tab.MediaStatus = ""
+	tab.MediaStatusErr = false
+	tab.MediaStatusUntil = time.Time{}
 	tab.Page.URL = target
 	if route != RouteWeb || prevOrigin != OriginFaviconURL(target) {
 		tab.Page.FaviconURL = ""
@@ -761,6 +773,7 @@ func (s *BrowserState) NavigateTab(tab *Tab, rawInput string, pushHistory bool) 
 		tab.Page.Loading = false
 		tab.LoadProgress = 0
 		tab.RawHTML = nil
+		tab.ParsedDoc = nil
 		tab.BaseURL = target
 	} else {
 		tab.Page.Loading = true

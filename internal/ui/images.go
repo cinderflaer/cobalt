@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"gioui.org/op/paint"
+	"github.com/cinderflaer/cobalt/internal/svg"
 	"github.com/cinderflaer/cobalt/internal/types"
 	_ "golang.org/x/image/webp"
 )
@@ -43,8 +44,29 @@ func isICO(data []byte) bool {
 	return len(data) >= 6 && data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01 && data[3] == 0x00
 }
 
+// looksLikeSVG reports whether data appears to be an SVG XML document.
+func looksLikeSVG(data []byte) bool {
+	trimmed := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	trimmed = bytes.TrimLeft(trimmed, " \t\r\n")
+	if len(trimmed) < 4 || trimmed[0] != '<' {
+		return false
+	}
+	probeLen := len(trimmed)
+	if probeLen > 1024 {
+		probeLen = 1024
+	}
+	probe := strings.ToLower(string(trimmed[:probeLen]))
+	if strings.HasPrefix(probe, "<svg") && (len(probe) == 4 || probe[4] == ' ' || probe[4] == '>' || probe[4] == '/' || probe[4] == '\t' || probe[4] == '\n' || probe[4] == '\r') {
+		return true
+	}
+	if strings.HasPrefix(probe, "<?xml") || strings.HasPrefix(probe, "<!--") || strings.HasPrefix(probe, "<!doctype svg") {
+		return strings.Contains(probe, "<svg")
+	}
+	return false
+}
+
 // decodeBounded decodes data only if its declared dimensions are sane.
-// Supports PNG, JPEG, GIF, WebP, and Windows ICO (PNG-encoded and BMP DIB).
+// Supports PNG, JPEG, GIF, WebP, SVG (via internal/svg), and Windows ICO (PNG-encoded and BMP DIB).
 func decodeBounded(data []byte) (image.Image, error) {
 	if len(data) == 0 {
 		return nil, errors.New("image: empty input")
@@ -54,6 +76,13 @@ func decodeBounded(data []byte) (image.Image, error) {
 	}
 	if isICO(data) {
 		return decodeICOBounded(data)
+	}
+	if looksLikeSVG(data) {
+		pngBytes, _, _, err := svg.RasterizeSVG(data, 0, 0, types.Color{R: 0x11, G: 0x18, B: 0x27, A: 255})
+		if err != nil {
+			return nil, err
+		}
+		return decodeStandardBounded(pngBytes, maxImageDimension)
 	}
 	return decodeStandardBounded(data, maxImageDimension)
 }
@@ -495,7 +524,7 @@ func (c *ImageCache) fetchAndDecode(ctx context.Context, imgURL string) (cachedI
 	resp, err := c.net.Fetch(fctx, &types.FetchRequest{
 		URL:           imgURL,
 		Method:        "GET",
-		Accept:        "image/avif,image/webp,image/png,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/*;q=0.8,*/*;q=0.5",
+		Accept:        "image/avif,image/webp,image/png,image/svg+xml,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/*;q=0.8,*/*;q=0.5",
 		IsSubresource: true,
 		Timeout:       8 * time.Second,
 	})
@@ -513,6 +542,27 @@ func (c *ImageCache) fetchAndDecode(ctx context.Context, imgURL string) (cachedI
 func (c *ImageCache) GetOrFetch(ctx context.Context, imgURL string) (paint.ImageOp, image.Point, bool) {
 	if ci, ok := c.lookup(imgURL); ok {
 		return ci.op, ci.size, true
+	}
+	// Support inline data:image/* (including data:image/svg+xml) URIs synchronously without network I/O.
+	trimmed := strings.TrimSpace(imgURL)
+	if len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:") {
+		c.mu.Lock()
+		bad := c.failed[imgURL]
+		c.mu.Unlock()
+		if bad {
+			return paint.ImageOp{}, image.Point{}, false
+		}
+		if decoded, ok := svg.DecodeDataURIImage(trimmed, 0, 0, types.Color{R: 0x11, G: 0x18, B: 0x27, A: 255}); ok {
+			if img, err := decodeBounded(decoded); err == nil {
+				ci := cachedImage{op: paint.NewImageOp(img), size: img.Bounds().Size()}
+				c.store(imgURL, ci)
+				return ci.op, ci.size, true
+			}
+		}
+		c.mu.Lock()
+		c.markFailedLocked(imgURL)
+		c.mu.Unlock()
+		return paint.ImageOp{}, image.Point{}, false
 	}
 	// Subresources may only be fetched over http(s): never cobalt://, file:, javascript:.
 	if !IsWebURL(imgURL) {

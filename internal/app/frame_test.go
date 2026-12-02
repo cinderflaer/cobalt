@@ -53,6 +53,8 @@ func TestFrameMountsCoreModulesAndBuiltins(t *testing.T) {
 	coreIDs := []string{
 		CoreModFirefoxIdentity,
 		CoreModRenderEngine,
+		CoreModJSRuntime,
+		CoreModMediaPlayer,
 		CoreModDataPoisoning,
 	}
 	for _, id := range coreIDs {
@@ -76,6 +78,9 @@ func TestFrameMountsCoreModulesAndBuiltins(t *testing.T) {
 
 	if !f.NetClient.IsPoisoningEnabled() {
 		t.Fatalf("expected core data poisoning to be enabled on NetClient")
+	}
+	if f.MediaPlayer == nil {
+		t.Fatalf("expected Frame.MediaPlayer to be initialized")
 	}
 
 	// Built-in toggleable mods live on the exact same ModManager.

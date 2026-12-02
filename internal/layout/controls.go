@@ -479,7 +479,7 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 	case dom.TagImg:
 		inner := types.Rect{X: r.X + g.bl + g.pl, Y: r.Y + g.bt + g.pt, W: max(r.W-g.bl-g.br-g.pl-g.pr, 0), H: max(r.H-g.bt-g.bb-g.pt-g.pb, 0)}
 		src := strings.TrimSpace(c.attr(id, "src"))
-		cmd := types.DrawCmd{Op: types.DrawImage, Rect: inner, ImageAlt: c.attr(id, "alt"), ImageFit: cs.ObjectFit.String()}
+		cmd := types.DrawCmd{Op: types.DrawImage, Rect: inner, Radius: cs.BorderRadius, ImageAlt: c.attr(id, "alt"), ImageFit: cs.ObjectFit.String()}
 		if isDataURI(src) {
 			cmd.ImageBytes = c.decodeDataImage(src, inner.W, inner.H, cs.Color)
 		} else {

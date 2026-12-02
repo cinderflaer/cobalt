@@ -24,9 +24,11 @@ import (
 
 	"github.com/cinderflaer/cobalt/internal/app"
 	"github.com/cinderflaer/cobalt/internal/config"
+	"github.com/cinderflaer/cobalt/internal/media"
 	"github.com/cinderflaer/cobalt/internal/mod"
 	cnet "github.com/cinderflaer/cobalt/internal/net"
 	"github.com/cinderflaer/cobalt/internal/types"
+	"github.com/cinderflaer/cobalt/internal/ui"
 )
 
 func newE2EFrame(tb testing.TB, cfg *config.Config, extra ...app.Option) *app.Frame {
@@ -120,6 +122,8 @@ func TestE2EMicrokernelCoreModulesAndBuiltins(t *testing.T) {
 	coreIDs := []string{
 		app.CoreModFirefoxIdentity,
 		app.CoreModRenderEngine,
+		app.CoreModJSRuntime,
+		app.CoreModMediaPlayer,
 		app.CoreModDataPoisoning,
 	}
 	for _, id := range coreIDs {
@@ -149,9 +153,9 @@ func TestE2EMicrokernelCoreModulesAndBuiltins(t *testing.T) {
 		t.Fatalf("expected core data-poisoning module to keep NetClient poisoning enabled")
 	}
 
-	// Verify all 7 mounted mods: 2 native core modules + 5 built-in mods.
-	if len(byID) != 7 {
-		t.Fatalf("expected 7 mounted mods (2 native core + 5 built-ins), got %d: %+v", len(byID), byID)
+	// Verify all 9 mounted mods: 4 native core modules + 5 built-in mods (1 core + 4 toggleable).
+	if len(byID) != 9 {
+		t.Fatalf("expected 9 mounted mods (4 native core + 5 built-ins), got %d: %+v", len(byID), byID)
 	}
 
 	// youtube-native: default ON & toggleable.
@@ -1155,4 +1159,267 @@ func BenchmarkCobaltFullSiteLoad(b *testing.B) {
 	b.Run("WarmCache", func(b *testing.B) {
 		runSub(b, "/warm", true)
 	})
+}
+
+// ---------------------------------------------------------------------------
+// 7. Phase C Upgrades: Modern Visuals, Sandboxed JS, YouTube+Media, Brave Search
+// ---------------------------------------------------------------------------
+
+func TestE2EModernVisualsSVGGradientShadowGridFloat(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<head>
+<title>Modern Visuals E2E</title>
+<style>
+  body { margin: 0; padding: 16px; background: #0f172a; color: #f8fafc; }
+  .banner {
+    background: linear-gradient(135deg, #2563eb, #db2777);
+    box-shadow: 0 8px 20px rgba(0,0,0,0.45);
+    border-radius: 12px;
+    padding: 16px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 16px;
+    margin-top: 16px;
+  }
+  .cell { background: #1e293b; padding: 12px; border-radius: 8px; }
+  .float-card { float: left; width: 120px; height: 60px; margin-right: 12px; background: #10b981; }
+  .clear { clear: both; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <svg width="32" height="32" viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" fill="#38bdf8"/></svg>
+    <h1>Modern Banner</h1>
+  </div>
+  <div class="grid">
+    <div class="cell">GRID_CELL_LEFT</div>
+    <div class="cell">GRID_CELL_RIGHT</div>
+  </div>
+  <div>
+    <div class="float-card">FLOATED_BOX</div>
+    <p>WRAPPED_BESIDE_FLOAT</p>
+    <div class="clear"></div>
+  </div>
+</body>
+</html>`))
+	}))
+	defer srv.Close()
+
+	f := newE2EFrame(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	page, err := f.LoadPage(ctx, srv.URL+"/", 1000)
+	if err != nil {
+		t.Fatalf("LoadPage failed: %v", err)
+	}
+
+	var hasSVGImage, hasGradient, hasShadow bool
+	var leftX, rightX, floatX, textX float32
+	for _, cmd := range page.DisplayList.Commands {
+		switch cmd.Op {
+		case types.DrawImage:
+			if len(cmd.ImageBytes) > 0 {
+				hasSVGImage = true
+			}
+		case types.DrawLinearGradient:
+			if len(cmd.GradientStops) >= 2 {
+				hasGradient = true
+			}
+		case types.DrawBoxShadow:
+			hasShadow = true
+		case types.DrawText:
+			switch {
+			case strings.Contains(cmd.Text, "GRID_CELL_LEFT"):
+				leftX = cmd.Rect.X
+			case strings.Contains(cmd.Text, "GRID_CELL_RIGHT"):
+				rightX = cmd.Rect.X
+			case strings.Contains(cmd.Text, "FLOATED_BOX"):
+				floatX = cmd.Rect.X
+			case strings.Contains(cmd.Text, "WRAPPED_BESIDE_FLOAT"):
+				textX = cmd.Rect.X
+			}
+		}
+	}
+
+	if !hasSVGImage {
+		t.Errorf("expected rasterized inline <svg> DrawImage command in DisplayList")
+	}
+	if !hasGradient {
+		t.Errorf("expected DrawLinearGradient command in DisplayList")
+	}
+	if !hasShadow {
+		t.Errorf("expected DrawBoxShadow command in DisplayList")
+	}
+	if rightX <= leftX+200 {
+		t.Errorf("expected 2-column CSS Grid placement: leftX=%v rightX=%v", leftX, rightX)
+	}
+	if textX <= floatX+80 {
+		t.Errorf("expected paragraph text narrowed beside float: floatX=%v textX=%v", floatX, textX)
+	}
+}
+
+func TestE2EWebpageJSHydrationAndSecurityGuards(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/data.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"msg":"FETCH_HYDRATED_OK"}`))
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<head>
+<title>Initial Title</title>
+<style>
+  .highlight { color: #38bdf8; }
+</style>
+</head>
+<body>
+  <h1 id="headline">BEFORE_JS</h1>
+  <div id="fetch-out">BEFORE_FETCH</div>
+  <div id="ad-out">BEFORE_AD_CHECK</div>
+  <div id="redir-out">BEFORE_REDIR_CHECK</div>
+  <script>
+    document.title = "JS Hydrated Title";
+    var h = document.getElementById("headline");
+    h.classList.add("highlight");
+    h.innerHTML = "<span>AFTER_JS_DOM_HYDRATION</span>";
+
+    // Attempt privileged scheme redirect — MUST be blocked!
+    try {
+      location.href = "cobalt://poison";
+      document.getElementById("redir-out").textContent = "REDIR_NOT_THROWN";
+    } catch (e) {
+      document.getElementById("redir-out").textContent = "PRIVILEGED_REDIRECT_BLOCKED";
+    }
+
+    // Legitimate same-origin fetch works.
+    fetch("/api/data.json").then(function(r) { return r.json(); }).then(function(d) {
+      document.getElementById("fetch-out").textContent = d.msg;
+    });
+
+    // Tracker/ad fetch MUST be blocked by ublock-origin mod!
+    fetch("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js").then(
+      function() { document.getElementById("ad-out").textContent = "AD_FETCH_UNEXPECTEDLY_ALLOWED"; },
+      function() { document.getElementById("ad-out").textContent = "AD_FETCH_BLOCKED_BY_UBLOCK"; }
+    );
+  </script>
+</body>
+</html>`))
+		}
+	}))
+	defer srv.Close()
+
+	f := newE2EFrame(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	page, err := f.LoadPage(ctx, srv.URL+"/", 1280)
+	if err != nil {
+		t.Fatalf("LoadPage failed: %v", err)
+	}
+
+	if page.URL != srv.URL+"/" {
+		t.Fatalf("location.href = cobalt://poison escaped to %q", page.URL)
+	}
+	if page.Title != "JS Hydrated Title" {
+		t.Errorf("page.Title = %q, want %q", page.Title, "JS Hydrated Title")
+	}
+	if page.Timings.ScriptsExecuted < 1 {
+		t.Errorf("expected ScriptsExecuted >= 1, got %d", page.Timings.ScriptsExecuted)
+	}
+	if !displayListContainsText(page.DisplayList, "AFTER_JS_DOM_HYDRATION") {
+		t.Errorf("expected innerHTML DOM mutation in DisplayList, got %v", collectDrawTexts(page.DisplayList))
+	}
+	if !displayListContainsText(page.DisplayList, "FETCH_HYDRATED_OK") {
+		t.Errorf("expected fetch() JSON hydration in DisplayList, got %v", collectDrawTexts(page.DisplayList))
+	}
+	if !displayListContainsText(page.DisplayList, "AD_FETCH_BLOCKED_BY_UBLOCK") {
+		t.Errorf("expected ublock-origin to reject ad fetch(), got %v", collectDrawTexts(page.DisplayList))
+	}
+	if !displayListContainsText(page.DisplayList, "PRIVILEGED_REDIRECT_BLOCKED") {
+		t.Errorf("expected cobalt:// redirect to be blocked, got %v", collectDrawTexts(page.DisplayList))
+	}
+}
+
+func TestE2EYouTubeWatchVideoHitAndMediaValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html lang="en" data-cobalt-youtube="1">
+<head><title>Cobalt Watch Demo - YouTube</title></head>
+<body>
+  <section class="yt-watch-hero">
+    <video class="yt-player" width="640" height="360" poster="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" data-cobalt-play="https://www.youtube.com/watch?v=dQw4w9WgXcQ"></video>
+    <button class="yt-play" type="button" data-cobalt-play="https://www.youtube.com/watch?v=dQw4w9WgXcQ">Play in Native Player (mpv)</button>
+    <video width="320" height="180" data-cobalt-play="file:///etc/passwd"></video>
+  </section>
+  <script>document.title = "SHOULD_NOT_RUN_ON_COBALT_YOUTUBE";</script>
+</body>
+</html>`))
+	}))
+	defer srv.Close()
+
+	f := newE2EFrame(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	page, err := f.LoadPage(ctx, srv.URL+"/watch?v=dQw4w9WgXcQ", 1280)
+	if err != nil {
+		t.Fatalf("LoadPage failed: %v", err)
+	}
+	if page.Title != "Cobalt Watch Demo - YouTube" {
+		t.Errorf("expected JS skipped on data-cobalt-youtube=1 HTML, got title %q", page.Title)
+	}
+	if page.Timings.ScriptsExecuted != 0 {
+		t.Errorf("expected 0 scripts executed on Cobalt-rendered YouTube HTML, got %d", page.Timings.ScriptsExecuted)
+	}
+
+	var videoHits []types.HitRegion
+	for _, hr := range page.DisplayList.HitRegions {
+		if hr.Kind == types.HitVideo {
+			videoHits = append(videoHits, hr)
+		}
+	}
+	if len(videoHits) < 2 {
+		t.Fatalf("expected >= 2 HitVideo regions (<video> + play button), got %+v", videoHits)
+	}
+	for _, vh := range videoHits {
+		if err := media.ValidateMediaURL(vh.MediaURL); err != nil {
+			t.Errorf("HitVideo MediaURL %q failed ValidateMediaURL: %v", vh.MediaURL, err)
+		}
+		if vh.MediaURL != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" {
+			t.Errorf("unexpected HitVideo MediaURL %q", vh.MediaURL)
+		}
+	}
+
+	// Verify media.ValidateMediaURL rejects unsafe inputs directly.
+	for _, bad := range []string{"file:///etc/passwd", "cobalt://poison", "--ytdl-raw-options=x", "javascript:alert(1)"} {
+		if err := media.ValidateMediaURL(bad); err == nil {
+			t.Errorf("ValidateMediaURL(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestE2EDefaultSearchEngineBrave(t *testing.T) {
+	if config.DefaultSearchURL != "https://search.brave.com/search?q=%s" {
+		t.Fatalf("DefaultSearchURL = %q, want Brave Search", config.DefaultSearchURL)
+	}
+	cfg := config.Default()
+	if cfg.UI.SearchURL != config.DefaultSearchURL {
+		t.Fatalf("cfg.UI.SearchURL = %q, want %q", cfg.UI.SearchURL, config.DefaultSearchURL)
+	}
+	got := ui.NormalizeInput("golang generics", "")
+	if got != "https://search.brave.com/search?q=golang+generics" {
+		t.Fatalf("NormalizeInput default search = %q, want Brave Search query URL", got)
+	}
+	if strings.Contains(got, "duckduckgo") {
+		t.Fatalf("default search URL must not reference DuckDuckGo: %q", got)
+	}
 }

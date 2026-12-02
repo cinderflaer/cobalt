@@ -1,13 +1,11 @@
 package ui
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"image"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,8 +19,9 @@ import (
 	"gioui.org/op/clip"
 	"gioui.org/unit"
 	"github.com/cinderflaer/cobalt/internal/config"
+	"github.com/cinderflaer/cobalt/internal/dom"
+	"github.com/cinderflaer/cobalt/internal/media"
 	"github.com/cinderflaer/cobalt/internal/types"
-	"golang.org/x/net/html"
 )
 
 // Optional deep-access ModManager interfaces (structural typing, zero edits to internal/types).
@@ -45,19 +44,45 @@ type uiEvent struct {
 	finalURL       string
 	rendered       *types.RenderedPage
 	rawHTML        []byte
+	doc            *dom.Document
 	cssCache       map[string][]byte
 	timings        types.PageTimings
 	err            error
 	isRelayout     bool
 	refreshDisplay bool
+	mediaStatus    string
+	mediaStatusErr bool
+}
+
+// AppOption customizes optional BrowserApp integrations while keeping NewApp
+// backwards-compatible with existing 4-argument callers.
+type AppOption func(*BrowserApp)
+
+// WithMediaPlayer attaches a native media player (e.g. mpv) for HitVideo clicks.
+func WithMediaPlayer(p *media.Player) AppOption {
+	return func(a *BrowserApp) { a.mediaPlayer = p }
+}
+
+// WithJSConfig overrides the webpage JS execution configuration for page loads.
+func WithJSConfig(jsCfg config.JSConfig) AppOption {
+	return func(a *BrowserApp) { a.jsCfg = jsCfg }
+}
+
+// WithPipelineHooks attaches optional host pipeline hooks (SyntheticResponse, subresource prefetch).
+func WithPipelineHooks(h PipelineHooks) AppOption {
+	return func(a *BrowserApp) { a.pipelineHooks = h }
 }
 
 // BrowserApp is the top-level native Gio browser application.
 type BrowserApp struct {
-	cfg       *config.Config
-	netClient types.NetClient
-	engine    types.Engine
-	mods      types.ModManager
+	cfg           *config.Config
+	netClient     types.NetClient
+	engine        types.Engine
+	mods          types.ModManager
+	mediaPlayer   *media.Player
+	ownsPlayer    bool
+	jsCfg         config.JSConfig
+	pipelineHooks PipelineHooks
 
 	theme    *UITheme
 	state    *BrowserState
@@ -84,7 +109,7 @@ type BrowserApp struct {
 }
 
 // NewApp constructs a decoupled Cobalt native Gio UI wired to the shared subsystem interfaces.
-func NewApp(cfg *config.Config, netClient types.NetClient, engine types.Engine, mods types.ModManager) *BrowserApp {
+func NewApp(cfg *config.Config, netClient types.NetClient, engine types.Engine, mods types.ModManager, opts ...AppOption) *BrowserApp {
 	if cfg == nil {
 		cfg = config.Default()
 	}
@@ -93,12 +118,18 @@ func NewApp(cfg *config.Config, netClient types.NetClient, engine types.Engine, 
 		netClient:  netClient,
 		engine:     engine,
 		mods:       mods,
+		jsCfg:      cfg.JS,
 		theme:      NewUITheme(),
 		state:      NewBrowserState(cfg),
 		pages:      NewPagesWidget(),
 		drawers:    NewDrawerWidget(),
 		events:     make(chan uiEvent, 64),
 		stopTicker: make(chan struct{}),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(a)
+		}
 	}
 	a.imgCache = NewImageCache(netClient, a.invalidate)
 	a.sidebar = NewSidebarWidget(a.imgCache)
@@ -174,6 +205,9 @@ func (a *BrowserApp) Close() {
 		}
 		if a.imgCache != nil {
 			a.imgCache.Clear()
+		}
+		if a.ownsPlayer && a.mediaPlayer != nil {
+			_ = a.mediaPlayer.Close()
 		}
 	}
 }
@@ -258,6 +292,22 @@ func (a *BrowserApp) applyEvent(ev uiEvent) {
 	if ev.refreshDisplay {
 		return
 	}
+	if ev.mediaStatus != "" {
+		tab := a.state.TabByID(ev.tabID)
+		if tab == nil {
+			tab = a.state.CurrentTab()
+		}
+		if tab != nil {
+			tab.MediaStatus = ev.mediaStatus
+			tab.MediaStatusErr = ev.mediaStatusErr
+			dur := 3500 * time.Millisecond
+			if ev.mediaStatusErr {
+				dur = 6 * time.Second
+			}
+			tab.MediaStatusUntil = time.Now().Add(dur)
+		}
+		return
+	}
 	tab := a.state.TabByID(ev.tabID)
 	if tab == nil || tab.LoadSeq != ev.loadSeq {
 		// Stale result from a cancelled or superseded navigation; discard cleanly.
@@ -281,8 +331,11 @@ func (a *BrowserApp) applyEvent(ev uiEvent) {
 			tab.History[tab.HistoryIndex] = ev.finalURL
 		}
 	}
-	if !ev.isRelayout && len(ev.rawHTML) > 0 {
-		tab.RawHTML = ev.rawHTML
+	if !ev.isRelayout {
+		if len(ev.rawHTML) > 0 {
+			tab.RawHTML = ev.rawHTML
+		}
+		tab.ParsedDoc = ev.doc
 	}
 	if len(ev.cssCache) > 0 {
 		if tab.CSSCache == nil {
@@ -414,266 +467,47 @@ func (a *BrowserApp) startAsyncLoad(tab *Tab, targetURL, method string, body []b
 		viewportW = 960
 	}
 	referer := tab.BaseURL
+	jsCfg := a.jsCfg
+	hooks := a.pipelineHooks
 
 	go func() {
 		defer cancel()
-		startTime := time.Now()
-
-		if a.engine == nil {
-			a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: fmt.Errorf("rendering engine unavailable")})
+		res, err := RunPagePipeline(ctx, a.cfg, a.netClient, a.engine, a.mods, PageRequest{
+			URL:           targetURL,
+			Method:        method,
+			Body:          body,
+			Referer:       referer,
+			ViewportWidth: viewportW,
+			JSConfig:      jsCfg,
+		}, hooks)
+		if ctx.Err() != nil {
 			return
 		}
-
-		// 0. Custom mod-registered cobalt:// pages (via deep-access ResolveModPage).
-		if strings.HasPrefix(strings.ToLower(targetURL), "cobalt://") {
-			if resolver, ok := a.mods.(modPageResolver); ok {
-				if modHTML, handled := resolver.ResolveModPage(targetURL); handled {
-					var injectedCSS []string
-					if a.mods != nil {
-						injectedCSS = a.mods.CollectInjectedCSS(targetURL)
-					}
-					rendered, err := a.engine.ParseAndLayout([]byte(modHTML), targetURL, nil, viewportW, injectedCSS)
-					if err != nil {
-						a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: err})
-						return
-					}
-					if dlRunner, ok := a.mods.(displayListHookRunner); ok {
-						_ = dlRunner.RunDisplayListHooks(&rendered.DisplayList, targetURL)
-					}
-					timings := rendered.Timings
-					timings.TotalMs = float64(time.Since(startTime).Microseconds()) / 1000.0
-					a.postEvent(uiEvent{
-						tabID:    tabID,
-						loadSeq:  seq,
-						finalURL: targetURL,
-						rendered: rendered,
-						rawHTML:  []byte(modHTML),
-						timings:  timings,
-					})
-					return
-				}
-			}
-		}
-
-		if a.netClient == nil {
-			a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: fmt.Errorf("network client unavailable")})
-			return
-		}
-
-		const maxMetaRefreshHops = 3
-		var (
-			resp            *types.FetchResponse
-			finalURL        string
-			htmlBytes       []byte
-			injectedCSS     []string
-			subFetched      int
-			cacheHits       int
-			trackersBlocked int
-		)
-
-		for hop := 0; hop <= maxMetaRefreshHops; hop++ {
-			reqHeaders := make(http.Header)
-			injectedCSS = nil
-
-			// 1. Mod request hooks.
-			if a.mods != nil {
-				hookCtx := &types.ModHookContext{
-					URL:      targetURL,
-					Method:   method,
-					Headers:  reqHeaders,
-					Metadata: map[string]string{"resource_type": "document", "page_url": targetURL},
-				}
-				if err := a.mods.RunRequestHooks(hookCtx); err == nil {
-					if hookCtx.Cancel {
-						a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: fmt.Errorf("navigation cancelled by active mod")})
-						return
-					}
-					if hookCtx.URL != "" {
-						targetURL = hookCtx.URL
-					}
-					if hookCtx.Headers != nil {
-						reqHeaders = hookCtx.Headers
-					}
-					injectedCSS = append(injectedCSS, hookCtx.InjectedCSS...)
-				}
-			}
-
-			// 2. Network fetch.
-			fetchReq := &types.FetchRequest{
-				URL:     targetURL,
-				Method:  method,
-				Headers: reqHeaders,
-				Body:    body,
-				Referer: referer,
-				Accept:  "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-				Timeout: timeout,
-			}
-			if method == http.MethodPost {
-				fetchReq.ContentType = "application/x-www-form-urlencoded"
-			}
-
-			var err error
-			resp, err = a.netClient.Fetch(ctx, fetchReq)
-			if err != nil {
-				a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: err})
-				return
-			}
-			if ctx.Err() != nil {
-				return
-			}
-
-			finalURL = resp.URL
-			if finalURL == "" {
-				finalURL = targetURL
-			}
-			htmlBytes = resp.Body
-			if resp.FromCache {
-				cacheHits++
-			}
-			if resp.ShortCircuited {
-				trackersBlocked++
-			}
-
-			// 3. Mod response & DOM hooks + injected CSS.
-			if a.mods != nil {
-				hookCtx := &types.ModHookContext{
-					URL:        finalURL,
-					Method:     method,
-					Headers:    resp.Headers,
-					StatusCode: resp.StatusCode,
-					HTML:       string(htmlBytes),
-					Metadata:   map[string]string{"resource_type": "document", "page_url": finalURL},
-				}
-				_ = a.mods.RunResponseHooks(hookCtx)
-				_ = a.mods.RunDOMHooks(hookCtx)
-				if hookCtx.HTML != "" {
-					htmlBytes = []byte(hookCtx.HTML)
-				}
-				injectedCSS = append(injectedCSS, hookCtx.InjectedCSS...)
-				injectedCSS = append(injectedCSS, a.mods.CollectInjectedCSS(finalURL)...)
-			}
-
-			// Follow safe immediate <meta http-equiv="refresh"> redirects (e.g. DuckDuckGo /l/?uddg=).
-			if hop < maxMetaRefreshHops {
-				if nextURL := extractMetaRefreshURL(htmlBytes, finalURL); nextURL != "" {
-					referer = finalURL
-					targetURL = nextURL
-					method = http.MethodGet
-					body = nil
-					continue
-				}
-			}
-			break
-		}
-
-		// 4. External CSS subresource fetcher with local cache & counters.
-		var cssMu sync.Mutex
-		localCSSCache := make(map[string][]byte)
-
-		cssFetcher := func(rawCSSURL string) ([]byte, error) {
-			resolved := ResolveRelativeURL(finalURL, rawCSSURL)
-			if !IsWebURL(resolved) {
-				return nil, fmt.Errorf("ui: blocked stylesheet subresource scheme %q", resolved)
-			}
-			cssMu.Lock()
-			if cached, ok := localCSSCache[resolved]; ok {
-				cssMu.Unlock()
-				return cached, nil
-			}
-			cssMu.Unlock()
-
-			// Run mod request hook for stylesheet subresource.
-			subHeaders := make(http.Header)
-			if a.mods != nil {
-				subHook := &types.ModHookContext{
-					URL:      resolved,
-					Method:   http.MethodGet,
-					Headers:  subHeaders,
-					Metadata: map[string]string{"resource_type": "stylesheet", "page_url": finalURL},
-				}
-				if err := a.mods.RunRequestHooks(subHook); err == nil {
-					if subHook.Cancel {
-						cssMu.Lock()
-						trackersBlocked++
-						cssMu.Unlock()
-						return nil, nil
-					}
-					if subHook.URL != "" {
-						resolved = subHook.URL
-					}
-					if subHook.Headers != nil {
-						subHeaders = subHook.Headers
-					}
-				}
-			}
-
-			subResp, subErr := a.netClient.Fetch(ctx, &types.FetchRequest{
-				URL:           resolved,
-				Method:        http.MethodGet,
-				Headers:       subHeaders,
-				Referer:       finalURL,
-				Accept:        "text/css,*/*;q=0.1",
-				IsSubresource: true,
-				Timeout:       5 * time.Second,
-			})
-			if subErr != nil {
-				return nil, subErr
-			}
-
-			cssMu.Lock()
-			subFetched++
-			if subResp.FromCache {
-				cacheHits++
-			}
-			if subResp.ShortCircuited {
-				trackersBlocked++
-			}
-			localCSSCache[resolved] = subResp.Body
-			cssMu.Unlock()
-			return subResp.Body, nil
-		}
-
-		// 5. Parse, style, layout, and paint display list.
-		rendered, err := a.engine.ParseAndLayout(htmlBytes, finalURL, cssFetcher, viewportW, injectedCSS)
 		if err != nil {
 			a.postEvent(uiEvent{tabID: tabID, loadSeq: seq, err: err})
 			return
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		if dlRunner, ok := a.mods.(displayListHookRunner); ok {
-			_ = dlRunner.RunDisplayListHooks(&rendered.DisplayList, finalURL)
-		}
-
-		timings := rendered.Timings
-		timings.DNSMs = resp.DNSMs
-		timings.TLSMs = resp.TLSMs
-		timings.TTFBMs = resp.TTFBMs
-		timings.SubresourcesFetched += subFetched
-		timings.CacheHits += cacheHits
-		timings.TrackersShortCircuited += trackersBlocked
-		timings.TotalMs = float64(time.Since(startTime).Microseconds()) / 1000.0
-
 		a.postEvent(uiEvent{
 			tabID:    tabID,
 			loadSeq:  seq,
-			finalURL: finalURL,
-			rendered: rendered,
-			rawHTML:  htmlBytes,
-			cssCache: localCSSCache,
-			timings:  timings,
+			finalURL: res.FinalURL,
+			rendered: res.Rendered,
+			rawHTML:  res.RawHTML,
+			doc:      res.Doc,
+			cssCache: res.CSSCache,
+			timings:  res.Timings,
 		})
 	}()
 }
 
 func (a *BrowserApp) startAsyncRelayout(tab *Tab, viewportW float32) {
-	if tab == nil || len(tab.RawHTML) == 0 || a.engine == nil || tab.Page.Loading {
+	if tab == nil || (len(tab.RawHTML) == 0 && tab.ParsedDoc == nil) || a.engine == nil || tab.Page.Loading {
 		return
 	}
 	tabID := tab.ID
 	seq := tab.LoadSeq
 	rawHTML := tab.RawHTML
+	parsedDoc := tab.ParsedDoc
 	baseURL := tab.BaseURL
 	if baseURL == "" {
 		baseURL = tab.Page.URL
@@ -696,7 +530,15 @@ func (a *BrowserApp) startAsyncRelayout(tab *Tab, viewportW float32) {
 			}
 			return nil, nil
 		}
-		rendered, err := a.engine.ParseAndLayout(rawHTML, baseURL, cssFetcher, viewportW, injectedCSS)
+		var (
+			rendered *types.RenderedPage
+			err      error
+		)
+		if docEngine, ok := a.engine.(DocumentLayouter); ok && parsedDoc != nil {
+			rendered, err = docEngine.LayoutDocument(parsedDoc, baseURL, cssFetcher, viewportW, injectedCSS)
+		} else {
+			rendered, err = a.engine.ParseAndLayout(rawHTML, baseURL, cssFetcher, viewportW, injectedCSS)
+		}
 		if err != nil {
 			return
 		}
@@ -704,7 +546,9 @@ func (a *BrowserApp) startAsyncRelayout(tab *Tab, viewportW float32) {
 			_ = dlRunner.RunDisplayListHooks(&rendered.DisplayList, baseURL)
 		}
 		timings := prevTimings
-		timings.ParseUs = rendered.Timings.ParseUs
+		if rendered.Timings.ParseUs > 0 {
+			timings.ParseUs = rendered.Timings.ParseUs
+		}
 		timings.StyleUs = rendered.Timings.StyleUs
 		timings.LayoutUs = rendered.Timings.LayoutUs
 		timings.PaintUs = rendered.Timings.PaintUs
@@ -716,6 +560,35 @@ func (a *BrowserApp) startAsyncRelayout(tab *Tab, viewportW float32) {
 			timings:    timings,
 			isRelayout: true,
 		})
+	}()
+}
+
+func (a *BrowserApp) playMedia(mediaURL, title string) {
+	tab := a.state.CurrentTab()
+	tabID := 0
+	if tab != nil {
+		tabID = tab.ID
+	}
+	if err := media.ValidateMediaURL(mediaURL); err != nil {
+		a.postEvent(uiEvent{tabID: tabID, mediaStatus: "Media blocked: " + err.Error(), mediaStatusErr: true})
+		return
+	}
+	player := a.mediaPlayer
+	if player == nil {
+		player = media.NewPlayer(a.cfg.Media)
+		a.mediaPlayer = player
+		a.ownsPlayer = true
+	}
+	go func() {
+		if err := player.Play(context.Background(), mediaURL, title); err != nil {
+			a.postEvent(uiEvent{tabID: tabID, mediaStatus: "Media error: " + err.Error(), mediaStatusErr: true})
+			return
+		}
+		label := title
+		if label == "" {
+			label = mediaURL
+		}
+		a.postEvent(uiEvent{tabID: tabID, mediaStatus: "▶ Playing in mpv: " + label, mediaStatusErr: false})
 	}()
 }
 
@@ -734,118 +607,6 @@ func (a *BrowserApp) postEvent(ev uiEvent) {
 		}
 	}
 	a.invalidate()
-}
-
-// extractMetaRefreshURL scans htmlBytes for an immediate <meta http-equiv="refresh" content="0; url=...">
-// redirect and returns the resolved http(s) target URL if allowed by AllowPageInitiatedNavigation.
-// Non-http(s) targets (cobalt://, file:, javascript:, etc.), delayed refreshes (>5s), and self-redirects return "".
-func extractMetaRefreshURL(htmlBytes []byte, baseURL string) string {
-	const maxScanBytes = 128 * 1024
-	scan := htmlBytes
-	if len(scan) > maxScanBytes {
-		scan = scan[:maxScanBytes]
-	}
-	z := html.NewTokenizer(bytes.NewReader(scan))
-	templateDepth := 0
-	for {
-		tt := z.Next()
-		switch tt {
-		case html.ErrorToken:
-			return ""
-		case html.EndTagToken:
-			name, _ := z.TagName()
-			if strings.EqualFold(string(name), "template") && templateDepth > 0 {
-				templateDepth--
-			}
-		case html.StartTagToken, html.SelfClosingTagToken:
-			name, hasAttr := z.TagName()
-			tag := strings.ToLower(string(name))
-			if tag == "template" {
-				if tt == html.StartTagToken {
-					templateDepth++
-				}
-				continue
-			}
-			if templateDepth > 0 || tag != "meta" || !hasAttr {
-				continue
-			}
-			var httpEquiv, content string
-			for {
-				k, v, more := z.TagAttr()
-				ks := strings.ToLower(string(k))
-				if ks == "http-equiv" {
-					httpEquiv = string(v)
-				} else if ks == "content" {
-					content = string(v)
-				}
-				if !more {
-					break
-				}
-			}
-			if !strings.EqualFold(strings.TrimSpace(httpEquiv), "refresh") {
-				continue
-			}
-			rawTarget := parseMetaRefreshContent(content)
-			if rawTarget == "" {
-				continue
-			}
-			resolved := ResolveRelativeURL(baseURL, rawTarget)
-			if !IsWebURL(resolved) || !AllowPageInitiatedNavigation(baseURL, resolved) {
-				return ""
-			}
-			if resolved == baseURL {
-				return ""
-			}
-			return resolved
-		}
-	}
-}
-
-func parseMetaRefreshContent(content string) string {
-	s := strings.TrimSpace(content)
-	if s == "" {
-		return ""
-	}
-	// Parse leading numeric delay (optional fractional part).
-	i := 0
-	for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
-		i++
-	}
-	if i == 0 {
-		return ""
-	}
-	delay, err := strconv.ParseFloat(s[:i], 64)
-	if err != nil || delay < 0 || delay > 5.0 {
-		return ""
-	}
-	rest := strings.TrimSpace(s[i:])
-	if rest == "" {
-		return ""
-	}
-	if rest[0] == ';' || rest[0] == ',' {
-		rest = strings.TrimSpace(rest[1:])
-	}
-	if rest == "" {
-		return ""
-	}
-	// Strip optional case-insensitive "url=" prefix.
-	if len(rest) >= 3 && strings.EqualFold(rest[:3], "url") {
-		after := strings.TrimSpace(rest[3:])
-		if strings.HasPrefix(after, "=") {
-			rest = strings.TrimSpace(after[1:])
-		}
-	}
-	if rest == "" {
-		return ""
-	}
-	if rest[0] == '\'' || rest[0] == '"' {
-		q := rest[0]
-		rest = rest[1:]
-		if end := strings.IndexByte(rest, q); end >= 0 {
-			rest = rest[:end]
-		}
-	}
-	return strings.TrimSpace(rest)
 }
 
 // LayoutFrame renders one complete Cobalt UI frame (sidebar + rounded frosted viewport + drawers).
@@ -949,6 +710,7 @@ func (a *BrowserApp) LayoutFrame(gtx layout.Context) layout.Dimensions {
 	viewportCB := ViewportCallbacks{
 		OnNavigate:   a.navigateFromPage,
 		OnSubmitForm: a.submitForm,
+		OnPlayMedia:  a.playMedia,
 		OnReload:     a.ReloadOrStop,
 		OnInvalidate: a.invalidate,
 	}
@@ -1041,7 +803,7 @@ func (a *BrowserApp) checkDebouncedRelayout(gtx layout.Context, tab *Tab, widthP
 	}
 	if diff >= 8 {
 		a.lastViewportWidthDp = widthDp
-		if tab != nil && tab.Route() == RouteWeb && len(tab.RawHTML) > 0 && !tab.Page.Loading {
+		if tab != nil && tab.Route() == RouteWeb && (len(tab.RawHTML) > 0 || tab.ParsedDoc != nil) && !tab.Page.Loading {
 			a.relayoutScheduled = true
 			a.relayoutWidthDp = widthDp
 			a.relayoutTabID = tab.ID

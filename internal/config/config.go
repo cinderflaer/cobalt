@@ -18,7 +18,7 @@ const (
 	DefaultFirefoxAppVersion     = "5.0 (X11)"
 	DefaultFirefoxTLSProfile     = "Firefox_133"
 	DefaultHomeURL               = "cobalt://home"
-	DefaultSearchURL             = "https://html.duckduckgo.com/html/?q=%s"
+	DefaultSearchURL             = "https://search.brave.com/search?q=%s"
 )
 
 // Config is the root configuration for Cobalt.
