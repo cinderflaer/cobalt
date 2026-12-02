@@ -20,7 +20,7 @@ cobalt.registerHook("onDOM", function (doc) { doc.title = "★ " + doc.title; })
 
 ## Manifest fields
 
-`id`, `name`, `version`, `author`, `description`, `enabled_by_default` (bool), `permissions`, `matches` (URL globs, `*` and `?`), `script` (optional), `style` (optional).
+`id`, `name`, `version`, `author`, `description`, `enabled_by_default` (bool), `permissions`, `matches` (URL globs, `*` and `?`), `script` (optional), `style` (optional), `filters` (optional list of filter-list files, e.g. `["filters.txt"]`).
 
 Permissions: `network` (request/response hooks), `css`, `dom`, `poison`, `ui`.
 
@@ -44,6 +44,11 @@ Scripts run in a goja VM with a 50ms timeout — keep them fast.
 
 | Mod | Default | What it does |
 |---|---|---|
-| `ad-bloat-stripper` | on | Blocks ad/tracker requests; hides ads, cookie banners, promo overlays |
-| `poison-boost` | on | Swaps tracking params (`utm_*`, `fbclid`, `gclid`…) for decoys; adds noise headers |
+| `ublock-origin` | on | uBlock Origin / EasyList compatible filtering (`filters.txt`) |
+| `data-poisoning` | on | Swaps tracking params for decoys, spoofs beacons, poisons tracker cookies; counters in storage |
 | `cobalt-reader` | off | Reader-mode typography; removes `<aside>` and clutter |
+
+## Filter lists (uBlock Origin / EasyList)
+
+Add `"filters": ["filters.txt"]` to `manifest.json`. Network rules (`||host^`, `@@` exceptions, `$third-party`, `$script`, `$image`, `$domain=`) and cosmetic rules (`##`, `#@#`) are supported.
+Drop any standard uBlock Origin / EasyList `.txt` list into `mods/ublock-origin/` or `~/.config/cobalt/mods/ublock-origin/` and list it in `filters`.

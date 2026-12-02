@@ -1,12 +1,13 @@
 {
-  "id": "ad-bloat-stripper",
-  "name": "Ad & Bloat Stripper",
+  "id": "ublock-origin",
+  "name": "uBlock Origin (Cobalt)",
   "version": "1.0.0",
   "author": "Cobalt",
-  "description": "Blocks common ad/tracker requests and hides ads, cookie banners and promo overlays.",
+  "description": "uBlock Origin / EasyList compatible network and cosmetic filtering.",
   "enabled_by_default": true,
   "permissions": ["network", "css", "dom"],
   "matches": ["*://*/*"],
+  "filters": ["filters.txt"],
   "script": "mod.js",
   "style": "mod.css"
 }

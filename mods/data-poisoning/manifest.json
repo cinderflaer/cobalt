@@ -1,9 +1,9 @@
 {
-  "id": "poison-boost",
-  "name": "Poison Boost",
+  "id": "data-poisoning",
+  "name": "Data Poisoning",
   "version": "1.0.0",
   "author": "Cobalt",
-  "description": "Replaces tracking query parameters with synthetic decoys and adds noise headers.",
+  "description": "Poisons tracking params, beacons and tracker cookies with synthetic decoys.",
   "enabled_by_default": true,
   "permissions": ["network", "poison"],
   "matches": ["*://*/*"],

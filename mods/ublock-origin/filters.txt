@@ -1,0 +1,58 @@
+[Adblock Plus 2.0]
+! Title: Cobalt uBlock Origin Built-in Filters
+! Description: Curated EasyList/EasyPrivacy/uBO-style rules. Drop any standard .txt list next to this file.
+! Version: 1.0.0
+!
+! --- Ads ---
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+||taboola.com^
+||outbrain.com^
+||amazon-adsystem.com^
+||adnxs.com^
+||criteo.com^
+||criteo.net^
+||moatads.com^
+||rubiconproject.com^
+||pubmatic.com^
+||openx.net^
+||adsrvr.org^
+! --- Trackers / analytics ---
+||googletagmanager.com^
+||google-analytics.com^
+||connect.facebook.net^
+||pixel.facebook.com^
+||hotjar.com^
+||scorecardresearch.com^
+||quantserve.com^
+||clarity.ms^
+||fullstory.com^
+||mixpanel.com^
+||segment.io^
+||amplitude.com^
+||bat.bing.com^
+||analytics.tiktok.com^
+! --- Path rules ---
+/pagead/*
+/ads/pixel*
+/gtag/js$script
+/adframe.$subdocument
+/banner_ads/$image,third-party
+! --- Exceptions ---
+@@||doubleclick.net/instream/ad_status.js$script
+@@||google-analytics.com/analytics.js$domain=example.com
+! --- Generic cosmetic ---
+##.ad-banner
+##.adsbox
+##.advertisement
+##.ad-slot
+##ins.adsbygoogle
+###onetrust-banner-sdk
+##.cookie-banner
+##.cc-window
+##.newsletter-popup
+##.sticky-promo
+! --- Domain-specific cosmetic ---
+example.com##.sponsored-box
+example.com#@#.ad-banner
