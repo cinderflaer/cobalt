@@ -16,6 +16,9 @@ import (
 	"github.com/cinderflaer/cobalt/internal/types"
 )
 
+// ErrCoreModLocked is returned when trying to disable a core module.
+var ErrCoreModLocked = errors.New("core module cannot be disabled")
+
 var _ types.ModManager = (*Manager)(nil)
 
 // defaultBuiltinFS is wired to the embedded builtin mods at merge time.
@@ -25,7 +28,9 @@ var defaultBuiltinFS fs.FS
 type Option func(*Manager)
 
 // WithStatePath overrides the persisted state file location.
-func WithStatePath(path string) Option { return func(m *Manager) { m.statePath = path; m.statePathSet = true } }
+func WithStatePath(path string) Option {
+	return func(m *Manager) { m.statePath = path; m.statePathSet = true }
+}
 
 // WithBuiltinFS sets the filesystem holding builtin mods.
 func WithBuiltinFS(fsys fs.FS) Option { return func(m *Manager) { m.builtinFS = fsys } }
@@ -51,6 +56,8 @@ type loadedMod struct {
 	hasReq   bool
 	hasResp  bool
 	hasDOM   bool
+	hasDL    bool
+	core     bool
 	hasJS    bool
 	lastErr  atomic.Value // string
 }
@@ -99,11 +106,13 @@ type Manager struct {
 	mods    []*loadedMod // sorted by ID
 	byID    map[string]*loadedMod
 	natives map[string]NativeMod
+
+	toggleHooks map[string][]func(bool)
 }
 
 // NewManager builds a Manager and loads all mods.
 func NewManager(cfg config.ModsConfig, opts ...Option) (*Manager, error) {
-	m := &Manager{cfg: cfg, builtinFS: defaultBuiltinFS, natives: map[string]NativeMod{}, byID: map[string]*loadedMod{}}
+	m := &Manager{cfg: cfg, builtinFS: defaultBuiltinFS, natives: map[string]NativeMod{}, toggleHooks: map[string][]func(bool){}, byID: map[string]*loadedMod{}}
 	for _, o := range opts {
 		o(m)
 	}
@@ -195,11 +204,19 @@ func (m *Manager) Reload() error {
 		lm := &loadedMod{
 			manifest: Manifest{ID: nm.ID, Name: nm.Name, Version: nm.Version, Author: nm.Author, Description: nm.Description,
 				EnabledByDefault: nm.EnabledByDefault, Permissions: nm.Permissions, Matches: nm.Matches},
-			path:   "native:" + nm.ID,
-			globs:  compileMatches(nm.Matches),
-			native: &nm,
-			css:    nm.CSS,
-			hasReq: nm.OnRequest != nil, hasResp: nm.OnResponse != nil, hasDOM: nm.OnDOM != nil,
+			path:    "native:" + nm.ID,
+			globs:   compileMatches(nm.Matches),
+			native:  &nm,
+			css:     nm.CSS,
+			core:    nm.Core,
+			hasReq:  nm.OnRequest != nil && hasPerm(nm.Permissions, permsNet...),
+			hasResp: nm.OnResponse != nil && hasPerm(nm.Permissions, permsNet...),
+			hasDOM:  nm.OnDOM != nil && hasPerm(nm.Permissions, permsDOM...),
+			hasDL:   nm.OnDisplayList != nil && hasPerm(nm.Permissions, permsDL...),
+		}
+		if nm.Core {
+			lm.manifest.Core = true
+			lm.manifest.Permissions = addCorePerm(nm.Permissions)
 		}
 		if lm.manifest.Name == "" {
 			lm.manifest.Name = nm.ID
@@ -209,13 +226,97 @@ func (m *Manager) Reload() error {
 	mods := make([]*loadedMod, 0, len(found))
 	byID := make(map[string]*loadedMod, len(found))
 	for id, lm := range found {
-		lm.enabled.Store(m.initialEnabled(id, lm.manifest.EnabledByDefault))
+		if lm.core {
+			lm.enabled.Store(true)
+		} else {
+			lm.enabled.Store(m.initialEnabled(id, lm.manifest.EnabledByDefault))
+		}
 		mods = append(mods, lm)
 		byID[id] = lm
 	}
 	sort.Slice(mods, func(i, j int) bool { return mods[i].manifest.ID < mods[j].manifest.ID })
 	m.mods, m.byID = mods, byID
+	var syncs []func()
+	for _, lm := range mods {
+		en := lm.enabled.Load()
+		if lm.native != nil && lm.native.OnToggle != nil {
+			f := lm.native.OnToggle
+			syncs = append(syncs, func() { safeToggle(f, en) })
+		}
+		for _, f := range m.toggleHooks[lm.manifest.ID] {
+			f := f
+			syncs = append(syncs, func() { safeToggle(f, en) })
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range syncs {
+		s()
+	}
+	m.mu.Lock() // balanced by the deferred Unlock
 	return nil
+}
+
+func safeToggle(f func(bool), enabled bool) {
+	defer func() { _ = recover() }()
+	f(enabled)
+}
+
+// OnToggle registers an extra callback fired when the mod id is toggled (and synced on Reload).
+func (m *Manager) OnToggle(id string, fn func(bool)) {
+	m.mu.Lock()
+	m.toggleHooks[id] = append(m.toggleHooks[id], fn)
+	m.mu.Unlock()
+}
+
+// IsCore reports whether id is a locked-on core module.
+func (m *Manager) IsCore(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	lm, ok := m.byID[id]
+	return ok && lm.core
+}
+
+// RegisterCoreModule registers a locked-on core engine module on the shared mod API.
+func (m *Manager) RegisterCoreModule(nm NativeMod) error {
+	nm.Core = true
+	nm.EnabledByDefault = true
+	nm.Permissions = addCorePerm(nm.Permissions)
+	return m.RegisterNativeMod(nm)
+}
+
+const corePoisoningID = "data-poisoning"
+
+// BindCoreDataPoisoning binds onToggle to the "data-poisoning" mod without
+// replacing a loaded disk/builtin implementation, and syncs the current state.
+func (m *Manager) BindCoreDataPoisoning(onToggle func(bool)) {
+	m.mu.Lock()
+	m.toggleHooks[corePoisoningID] = []func(bool){onToggle}
+	lm := m.byID[corePoisoningID]
+	m.mu.Unlock()
+	if lm != nil {
+		safeToggle(onToggle, lm.enabled.Load())
+	}
+}
+
+// RegisterCoreDataPoisoningMod makes the built-in data-poisoning mod drive the net client.
+func (m *Manager) RegisterCoreDataPoisoningMod(client types.NetClient) error {
+	if client == nil {
+		return errors.New("nil net client")
+	}
+	m.BindCoreDataPoisoning(client.SetPoisoningEnabled)
+	m.mu.RLock()
+	_, loaded := m.byID[corePoisoningID]
+	m.mu.RUnlock()
+	if loaded {
+		return nil
+	}
+	return m.RegisterNativeMod(NativeMod{
+		ID: corePoisoningID, Name: "Data Poisoning", Version: "1.0.0", Author: "Cobalt",
+		Description:      "Core data poisoning engine",
+		Core:             true,
+		EnabledByDefault: true,
+		Permissions:      []string{"engine.net", "engine.transport", "engine.background", "poison", PermCore},
+	})
 }
 
 // scanFS loads every subdirectory of root containing manifest.json into found (overriding by ID).
@@ -246,7 +347,10 @@ func (m *Manager) scanFS(root fs.FS, pathPrefix string, found map[string]*loaded
 			continue
 		}
 		mf.DetectFiles(sub)
-		lm := &loadedMod{manifest: mf, path: pathPrefix + e.Name(), globs: compileMatches(mf.Matches)}
+		if mf.Core {
+			mf.Permissions = addCorePerm(mf.Permissions)
+		}
+		lm := &loadedMod{manifest: mf, path: pathPrefix + e.Name(), globs: compileMatches(mf.Matches), core: mf.Core}
 		if mf.Style != "" {
 			if css, err := fs.ReadFile(sub, mf.Style); err == nil {
 				lm.css = string(css)
@@ -290,7 +394,7 @@ func (m *Manager) ListMods() []types.ModInfo {
 		out = append(out, types.ModInfo{
 			ID: lm.manifest.ID, Name: lm.manifest.Name, Version: lm.manifest.Version,
 			Description: lm.manifest.Description, Author: lm.manifest.Author, Path: lm.path,
-			Enabled: lm.enabled.Load(), Matches: append([]string(nil), lm.manifest.Matches...),
+			Enabled: lm.enabled.Load() || lm.core, Matches: append([]string(nil), lm.manifest.Matches...),
 			HasJS: lm.hasJS, HasCSS: lm.css != "" || lm.manifest.Style != "", Hooks: lm.hooks(), LastError: lm.errString(),
 		})
 	}
@@ -305,8 +409,23 @@ func (m *Manager) SetEnabled(id string, enabled bool) error {
 	if !ok {
 		return fmt.Errorf("mod %q not found", id)
 	}
+	if lm.core {
+		if !enabled {
+			return ErrCoreModLocked
+		}
+		return nil
+	}
 	lm.enabled.Store(enabled)
 	_ = m.state.set(id, enabled)
+	if lm.native != nil && lm.native.OnToggle != nil {
+		safeToggle(lm.native.OnToggle, enabled)
+	}
+	m.mu.RLock()
+	hooks := append([]func(bool){}, m.toggleHooks[id]...)
+	m.mu.RUnlock()
+	for _, f := range hooks {
+		safeToggle(f, enabled)
+	}
 	return nil
 }
 
@@ -389,7 +508,7 @@ func (m *Manager) CollectInjectedCSS(pageURL string) []string {
 		if !lm.enabled.Load() || !lm.MatchesURL(pageURL) {
 			continue
 		}
-		if lm.css != "" && hasPerm(lm.manifest.Permissions, "css", "ui") {
+		if lm.css != "" && hasPerm(lm.manifest.Permissions, permsCSS...) {
 			out = append(out, lm.css)
 		}
 		if lm.sb != nil {
@@ -397,4 +516,51 @@ func (m *Manager) CollectInjectedCSS(pageURL string) []string {
 		}
 	}
 	return out
+}
+
+// RunDisplayListHooks lets enabled mods post-process the rendered display list.
+func (m *Manager) RunDisplayListHooks(dl *types.DisplayList, pageURL string) error {
+	if !m.cfg.Enabled || dl == nil {
+		return nil
+	}
+	for _, lm := range m.snapshot() {
+		if !lm.hasDL || !lm.enabled.Load() || !lm.MatchesURL(pageURL) {
+			continue
+		}
+		if err := safeCall(func() error { return lm.native.OnDisplayList(dl, pageURL) }); err != nil {
+			lm.setErr(fmt.Errorf("onDisplayList: %w", err))
+		}
+	}
+	return nil
+}
+
+// ResolveModPage returns HTML for a mod-provided cobalt:// route.
+func (m *Manager) ResolveModPage(route string) (string, bool) {
+	if !m.cfg.Enabled {
+		return "", false
+	}
+	for _, lm := range m.snapshot() {
+		if lm.native == nil || lm.native.OnUIPage == nil || !lm.enabled.Load() || !hasPerm(lm.manifest.Permissions, permsPage...) {
+			continue
+		}
+		var html string
+		var handled bool
+		if err := safeCall(func() error { html, handled = lm.native.OnUIPage(route); return nil }); err != nil {
+			lm.setErr(fmt.Errorf("onUIPage: %w", err))
+			continue
+		}
+		if handled {
+			return html, true
+		}
+	}
+	return "", false
+}
+
+func safeCall(f func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return f()
 }

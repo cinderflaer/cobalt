@@ -18,6 +18,8 @@ type Manifest struct {
 	Matches          []string `json:"matches"`
 	Script           string   `json:"script"`
 	Style            string   `json:"style"`
+	Filters          []string `json:"filters,omitempty"`
+	Core             bool     `json:"core,omitempty"`
 }
 
 // Validate checks required fields.
@@ -31,7 +33,7 @@ func (m *Manifest) Validate() error {
 	if strings.TrimSpace(m.Version) == "" {
 		return errors.New("manifest: version is required")
 	}
-	for _, p := range []string{m.Script, m.Style} {
+	for _, p := range append([]string{m.Script, m.Style}, m.Filters...) {
 		if p != "" && !fs.ValidPath(p) {
 			return errors.New("manifest: invalid file path " + p)
 		}
@@ -60,6 +62,9 @@ func hasPerm(perms []string, any ...string) bool {
 		return true
 	}
 	for _, p := range perms {
+		if p == PermCore {
+			return true // core modules are granted every capability
+		}
 		for _, a := range any {
 			if p == a {
 				return true
@@ -67,6 +72,27 @@ func hasPerm(perms []string, any ...string) bool {
 		}
 	}
 	return false
+}
+
+// PermCore marks locked-on core engine modules (grants all capabilities).
+const PermCore = "core"
+
+// Permission groups (short names and deep engine names).
+var (
+	permsNet  = []string{"network", "poison", "engine.net", "engine.transport"}
+	permsDOM  = []string{"dom", "engine.dom", "engine.layout"}
+	permsCSS  = []string{"css", "ui", "engine.css", "engine.layout", "engine.ui"}
+	permsDL   = []string{"engine.displaylist", "engine.layout", "engine.ui"}
+	permsPage = []string{"ui", "engine.ui"}
+)
+
+func addCorePerm(perms []string) []string {
+	for _, p := range perms {
+		if p == PermCore {
+			return perms
+		}
+	}
+	return append(append([]string(nil), perms...), PermCore)
 }
 
 // compileMatches compiles match globs.

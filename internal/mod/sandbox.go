@@ -79,14 +79,14 @@ func newSandbox(modID, src string, perms []string, timeout time.Duration, logger
 func (sb *sandbox) hookAllowed(name string) bool {
 	switch name {
 	case hookRequest, hookResponse:
-		return hasPerm(sb.perms, "network", "poison")
+		return hasPerm(sb.perms, permsNet...)
 	case hookDOM:
-		return hasPerm(sb.perms, "dom")
+		return hasPerm(sb.perms, permsDOM...)
 	}
 	return false
 }
 
-func (sb *sandbox) canCSS() bool { return hasPerm(sb.perms, "css", "ui") }
+func (sb *sandbox) canCSS() bool { return hasPerm(sb.perms, permsCSS...) }
 
 // hookNames lists registered hooks in a stable order.
 func (sb *sandbox) hookNames() []string {
@@ -248,9 +248,17 @@ func (sb *sandbox) run(name string, ctx *types.ModHookContext) error {
 			_ = h.Delete(key)
 		}
 	})
+	var synth *SyntheticResponse
 	switch name {
 	case hookRequest:
 		_ = obj.Set("method", ctx.Method)
+		_ = obj.Set("respond", func(status int, contentType, body string) {
+			synth = &SyntheticResponse{StatusCode: status, ContentType: contentType, Body: body}
+			_ = obj.Set("statusCode", status)
+			_ = obj.Set("contentType", contentType)
+			_ = obj.Set("body", body)
+			_ = obj.Set("cancel", true)
+		})
 		_ = obj.Set("block", func() { _ = obj.Set("cancel", true) })
 		_ = obj.Set("redirect", func(u string) { _ = obj.Set("url", u) })
 		_ = obj.Set("addPoisonAction", func(detail string) {
@@ -311,6 +319,9 @@ func (sb *sandbox) run(name string, ctx *types.ModHookContext) error {
 	switch name {
 	case hookRequest:
 		ctx.Method = obj.Get("method").String()
+		if synth != nil {
+			SetSyntheticResponse(ctx, synth.StatusCode, synth.ContentType, synth.Body)
+		}
 	case hookResponse:
 		ctx.StatusCode = int(obj.Get("statusCode").ToInteger())
 		ctx.HTML = obj.Get("html").String()
