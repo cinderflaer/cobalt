@@ -128,6 +128,10 @@ func (t *FirefoxTransport) dialTLS(ctx context.Context, addr string, h1Only bool
 		ServerName:         host,
 		RootCAs:            t.rootCAs,
 		ClientSessionCache: t.sessions,
+		// Firefox uTLS presets omit PreSharedKeyExtension. Predefined ClientHelloIDs
+		// default to skipping TLS 1.3 resumption when PSK is absent, but HelloCustom
+		// (used when rewriting ALPN for h1Only) panics in initPskExt unless enabled.
+		PreferSkipResumptionOnNilExtension: true,
 	}
 	var uc *utls.UConn
 	if h1Only {
