@@ -126,11 +126,19 @@ func freshness(r *types.FetchResponse, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	h := r.Headers
+	if len(h.Values("Set-Cookie")) > 0 {
+		return 0, false
+	}
 	if strings.Contains(strings.ToLower(h.Get("Pragma")), "no-cache") {
 		return 0, false
 	}
-	if strings.TrimSpace(h.Get("Vary")) == "*" {
-		return 0, false
+	for _, v := range h.Values("Vary") {
+		for _, field := range strings.Split(v, ",") {
+			switch strings.ToLower(strings.TrimSpace(field)) {
+			case "*", "cookie", "authorization":
+				return 0, false
+			}
+		}
 	}
 	maxAge := time.Duration(-1)
 	for _, v := range h.Values("Cache-Control") {

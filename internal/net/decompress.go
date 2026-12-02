@@ -18,6 +18,9 @@ import (
 // MaxDecodedSize caps decompressed payloads (zip-bomb guard).
 const MaxDecodedSize = 64 << 20
 
+// maxEncodingLayers caps nested Content-Encoding chains against layered decompression bombs.
+const maxEncodingLayers = 5
+
 // ErrTooLarge is returned when a decoded body exceeds MaxDecodedSize.
 var ErrTooLarge = errors.New("net: decoded body exceeds 64MB limit")
 
@@ -33,12 +36,18 @@ func Decompress(body []byte, contentEncoding string) ([]byte, error) {
 		return body, nil
 	}
 	encs := strings.Split(contentEncoding, ",")
+	layers := 0
 	for i := len(encs) - 1; i >= 0; i-- {
 		enc := strings.ToLower(strings.TrimSpace(encs[i]))
+		if enc == "" || enc == "identity" {
+			continue
+		}
+		layers++
+		if layers > maxEncodingLayers {
+			return nil, fmt.Errorf("net: too many content-encoding layers (max %d)", maxEncodingLayers)
+		}
 		var err error
 		switch enc {
-		case "", "identity":
-			continue
 		case "gzip", "x-gzip":
 			body, err = decodeReader(body, func(r io.Reader) (io.Reader, error) { return gzip.NewReader(r) })
 		case "deflate":

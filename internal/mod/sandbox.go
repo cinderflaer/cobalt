@@ -43,9 +43,10 @@ type sandbox struct {
 	timeout time.Duration
 	logger  func(modID, msg string)
 
-	mu    sync.Mutex // guards vm
-	vm    *goja.Runtime
-	hooks map[string]goja.Callable
+	mu     sync.Mutex // guards vm
+	vm     *goja.Runtime
+	hooks  map[string]goja.Callable
+	sealed bool
 
 	storeMu    sync.Mutex
 	storage    map[string]string
@@ -88,6 +89,7 @@ func newSandbox(modID, src string, perms []string, timeout time.Duration, logger
 			delete(sb.hooks, name)
 		}
 	}
+	sb.sealed = true
 	return sb, nil
 }
 
@@ -219,13 +221,18 @@ func (sb *sandbox) installAPI() {
 	})
 	_ = c.Set("storage", st)
 	_ = c.Set("registerHook", func(name string, fn goja.Value) {
+		if sb.sealed {
+			panic(vm.NewTypeError("registerHook: hooks may only be registered during initialization"))
+		}
 		f, ok := goja.AssertFunction(fn)
 		if !ok {
 			panic(vm.NewTypeError("registerHook: second argument must be a function"))
 		}
 		switch name {
 		case hookRequest, hookResponse, hookDOM:
-			sb.hooks[name] = f
+			if sb.hookAllowed(name) {
+				sb.hooks[name] = f
+			}
 		default:
 			panic(vm.NewTypeError("registerHook: unknown hook " + name))
 		}
@@ -342,7 +349,17 @@ func (sb *sandbox) run(name string, ctx *types.ModHookContext) error {
 				_ = obj.Set("html", html)
 			}), goja.FLAG_FALSE, goja.FLAG_TRUE)
 		_ = obj.Set("replaceHTML", func(oldS, newS string) {
-			_ = obj.Set("html", strings.ReplaceAll(obj.Get("html").String(), oldS, newS))
+			if oldS == "" {
+				return
+			}
+			cur := obj.Get("html").String()
+			if len(newS) > len(oldS) {
+				cnt := strings.Count(cur, oldS)
+				if int64(len(cur))+int64(cnt)*int64(len(newS)-len(oldS)) > maxHookTextBytes {
+					panic(vm.NewTypeError("replaceHTML: result exceeds size limit"))
+				}
+			}
+			_ = obj.Set("html", strings.ReplaceAll(cur, oldS, newS))
 		})
 	}
 

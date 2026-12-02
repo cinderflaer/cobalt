@@ -112,6 +112,13 @@ func ms(d time.Duration) float64 { return float64(d) / 1e6 }
 
 // sendRaw sends a decoy/beacon request, bypassing cache, poisoning and cookies.
 func (c *Client) sendRaw(ctx context.Context, rawURL string, headers http.Header) (int, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return 0, err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return 0, fmt.Errorf("net: unsupported scheme %q", u.Scheme)
+	}
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.Net.RequestTimeout+time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)

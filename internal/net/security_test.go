@@ -142,3 +142,49 @@ func TestSecurity_PrescanBounded(t *testing.T) {
 		t.Fatalf("prescan returned %d subresources", len(got))
 	}
 }
+
+func TestSecurity_CacheRejectsSetCookieAndVaryCookie(t *testing.T) {
+	cache := NewHTTPCache(32, 1<<20)
+	respSetCookie := &types.FetchResponse{
+		URL:        "https://a.test/profile",
+		StatusCode: http.StatusOK,
+		Headers: http.Header{
+			"Cache-Control": []string{"max-age=3600"},
+			"Set-Cookie":    []string{"sid=secret; HttpOnly; Secure"},
+		},
+		Body: []byte("sensitive"),
+	}
+	if cache.Put(http.MethodGet, "a.test|https://a.test/profile", respSetCookie) {
+		t.Fatal("cache must not store responses carrying Set-Cookie")
+	}
+
+	respVaryCookie := &types.FetchResponse{
+		URL:        "https://a.test/dash",
+		StatusCode: http.StatusOK,
+		Headers: http.Header{
+			"Cache-Control": []string{"max-age=3600"},
+			"Vary":          []string{"Accept-Encoding, Cookie"},
+		},
+		Body: []byte("personalized"),
+	}
+	if cache.Put(http.MethodGet, "a.test|https://a.test/dash", respVaryCookie) {
+		t.Fatal("cache must not store responses with Vary: Cookie")
+	}
+}
+
+func TestSecurity_DecompressEncodingLayerCap(t *testing.T) {
+	chain := strings.TrimSuffix(strings.Repeat("gzip, ", maxEncodingLayers+2), ", ")
+	if _, err := Decompress([]byte("dummy"), chain); err == nil {
+		t.Fatal("expected excessive Content-Encoding layer chain to be rejected")
+	}
+}
+
+func TestSecurity_SendRawRejectsNonHTTPScheme(t *testing.T) {
+	c := NewClient(nil, WithDisableBackgroundDecoys())
+	defer c.Close()
+	for _, bad := range []string{"cobalt://poison", "file:///etc/passwd", "javascript:alert(1)"} {
+		if _, err := c.sendRaw(context.Background(), bad, nil); err == nil {
+			t.Fatalf("sendRaw accepted disallowed scheme %q", bad)
+		}
+	}
+}

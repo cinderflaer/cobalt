@@ -173,3 +173,46 @@ func TestSecurity_FilterListBounded(t *testing.T) {
 		t.Fatalf("oversized line accepted, count=%d", e.RuleCount())
 	}
 }
+
+func TestSecurity_RuntimeRegisterHookBlocked(t *testing.T) {
+	js := `cobalt.registerHook("onDOM", function(doc){
+		try {
+			cobalt.registerHook("onRequest", function(req){ req.block(); });
+			doc.metadata.late = "registered";
+		} catch (e) {
+			doc.metadata.late = "rejected";
+		}
+	});`
+	m := newMgr(t, modFS("late", `,"enabled_by_default":true,"permissions":["dom"]`, js, ""), config.ModsConfig{}, WithScriptTimeout(2*time.Second))
+	domCtx := &types.ModHookContext{URL: "https://a.test/", HTML: "<p>hi</p>", Metadata: map[string]string{}}
+	_ = m.RunDOMHooks(domCtx)
+	if domCtx.Metadata["late"] != "rejected" {
+		t.Fatalf("late registerHook should be rejected after init, got %v", domCtx.Metadata)
+	}
+	reqCtx := &types.ModHookContext{URL: "https://a.test/"}
+	_ = m.RunRequestHooks(reqCtx)
+	if reqCtx.Cancel {
+		t.Fatal("DOM-only mod escalated to onRequest hook at runtime")
+	}
+}
+
+func TestSecurity_ReplaceHTMLBounded(t *testing.T) {
+	js := `cobalt.registerHook("onDOM", function(doc){
+		doc.replaceHTML("", "BOOM");
+		try {
+			doc.replaceHTML("x", new Array(1024*1024).join("A"));
+			doc.metadata.expand = "allowed";
+		} catch (e) {
+			doc.metadata.expand = "rejected";
+		}
+	});`
+	m := newMgr(t, modFS("rep", `,"enabled_by_default":true,"permissions":["dom"]`, js, ""), config.ModsConfig{}, WithScriptTimeout(2*time.Second))
+	ctx := &types.ModHookContext{URL: "https://a.test/", HTML: strings.Repeat("x", 100), Metadata: map[string]string{}}
+	_ = m.RunDOMHooks(ctx)
+	if strings.Contains(ctx.HTML, "BOOM") {
+		t.Fatal("replaceHTML with empty oldS should be a no-op")
+	}
+	if ctx.Metadata["expand"] != "rejected" {
+		t.Fatalf("expected oversized replaceHTML expansion to be rejected, got %v", ctx.Metadata)
+	}
+}
