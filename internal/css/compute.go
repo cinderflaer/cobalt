@@ -22,6 +22,8 @@ const (
 	DisplayTableRow
 	DisplayTableCell
 	DisplayTableRowGroup
+	DisplayGrid
+	DisplayInlineGrid
 )
 
 type Position uint8
@@ -166,6 +168,25 @@ type ComputedStyle struct {
 	RowGap, ColumnGap, FlexGrow, FlexShrink                              float32
 	FlexBasis                                                            Length
 	ListStyleType                                                        ListStyleType
+
+	BackgroundImage    string
+	BackgroundGradient *LinearGradient
+	BackgroundSize     BackgroundSize
+	BackgroundRepeat   BackgroundRepeat
+	BackgroundPosX     float32
+	BackgroundPosY     float32
+
+	BoxShadows []BoxShadow
+
+	GridTemplateColumns GridTemplate
+	GridTemplateRows    GridTemplate
+	GridColumn          GridSpan
+	GridRow             GridSpan
+
+	Float        Float
+	Clear        Clear
+	ObjectFit    ObjectFit
+	TextOverflow TextOverflow
 
 	// internal cascade state
 	lhFactor, lhAbs float32
@@ -473,14 +494,23 @@ func (c *computer) finish(cs *ComputedStyle) {
 	} else {
 		cs.LineHeight = cs.lhFactor * cs.FontSize
 	}
-	cs.HasBackground = cs.BackgroundColor.A > 0
+	cs.HasBackground = cs.BackgroundColor.A > 0 || cs.BackgroundImage != "" || cs.BackgroundGradient != nil
 	if cs.Position == PositionAbsolute || cs.Position == PositionFixed {
-		switch cs.Display {
-		case DisplayInline, DisplayInlineBlock:
-			cs.Display = DisplayBlock
-		case DisplayInlineFlex:
-			cs.Display = DisplayFlex
-		}
+		cs.Float = FloatNone
+		blockify(cs)
+	} else if cs.Float != FloatNone {
+		blockify(cs)
+	}
+}
+
+func blockify(cs *ComputedStyle) {
+	switch cs.Display {
+	case DisplayInline, DisplayInlineBlock:
+		cs.Display = DisplayBlock
+	case DisplayInlineFlex:
+		cs.Display = DisplayFlex
+	case DisplayInlineGrid:
+		cs.Display = DisplayGrid
 	}
 }
 
@@ -598,6 +628,40 @@ func copyProp(dst, src *ComputedStyle, p string) {
 		dst.FlexShrink = src.FlexShrink
 	case "flex-basis":
 		dst.FlexBasis = src.FlexBasis
+	case "background-image":
+		dst.BackgroundImage, dst.BackgroundGradient = src.BackgroundImage, src.BackgroundGradient
+	case "background-size":
+		dst.BackgroundSize = src.BackgroundSize
+	case "background-repeat":
+		dst.BackgroundRepeat = src.BackgroundRepeat
+	case "background-position":
+		dst.BackgroundPosX, dst.BackgroundPosY = src.BackgroundPosX, src.BackgroundPosY
+	case "box-shadow":
+		dst.BoxShadows = src.BoxShadows
+	case "grid-template-columns":
+		dst.GridTemplateColumns = src.GridTemplateColumns
+	case "grid-template-rows":
+		dst.GridTemplateRows = src.GridTemplateRows
+	case "grid-column":
+		dst.GridColumn = src.GridColumn
+	case "grid-row":
+		dst.GridRow = src.GridRow
+	case "grid-column-start":
+		dst.GridColumn.Start = src.GridColumn.Start
+	case "grid-column-end":
+		dst.GridColumn.End = src.GridColumn.End
+	case "grid-row-start":
+		dst.GridRow.Start = src.GridRow.Start
+	case "grid-row-end":
+		dst.GridRow.End = src.GridRow.End
+	case "float":
+		dst.Float = src.Float
+	case "clear":
+		dst.Clear = src.Clear
+	case "object-fit":
+		dst.ObjectFit = src.ObjectFit
+	case "text-overflow":
+		dst.TextOverflow = src.TextOverflow
 	default:
 		if rest, ok := strings.CutPrefix(p, "border-"); ok {
 			side, kind, _ := strings.Cut(rest, "-")
@@ -630,6 +694,12 @@ func (c *computer) colorVal(cs *ComputedStyle, v string) (types.Color, bool) {
 
 func (c *computer) apply(cs, parent *ComputedStyle, prop, val string) {
 	v := strings.TrimSpace(val)
+	switch prop {
+	case "grid-row-gap":
+		prop = "row-gap"
+	case "grid-column-gap":
+		prop = "column-gap"
+	}
 	var lv string
 	if prop == "font-family" {
 		lv = v
@@ -664,11 +734,15 @@ func (c *computer) apply(cs, parent *ComputedStyle, prop, val string) {
 	switch prop {
 	case "display":
 		switch lv {
-		case "block", "grid", "flow-root", "table-caption":
+		case "block", "flow-root", "table-caption":
 			cs.Display = DisplayBlock
+		case "grid":
+			cs.Display = DisplayGrid
+		case "inline-grid":
+			cs.Display = DisplayInlineGrid
 		case "inline", "contents":
 			cs.Display = DisplayInline
-		case "inline-block", "inline-grid":
+		case "inline-block":
 			cs.Display = DisplayInlineBlock
 		case "flex":
 			cs.Display = DisplayFlex
@@ -757,6 +831,10 @@ func (c *computer) apply(cs, parent *ComputedStyle, prop, val string) {
 			cs.BackgroundColor = col
 			cs.BackgroundExplicit = true
 		}
+	case "background-image", "background-size", "background-repeat", "background-position", "box-shadow",
+		"grid-template-columns", "grid-template-rows", "grid-column", "grid-row", "grid-column-start",
+		"grid-column-end", "grid-row-start", "grid-row-end", "float", "clear", "object-fit", "text-overflow":
+		c.applyModern(cs, prop, v, lv)
 	case "opacity":
 		if n, ok := ParseNumber(strings.TrimSuffix(v, "%")); ok {
 			if strings.HasSuffix(v, "%") {

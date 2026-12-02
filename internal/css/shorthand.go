@@ -9,7 +9,7 @@ var sides = [4]string{"top", "right", "bottom", "left"}
 var shorthandLonghands = func() map[string][]string {
 	m := map[string][]string{
 		"border-radius":   {"border-radius"},
-		"background":      {"background-color"},
+		"background":      {"background-color", "background-image", "background-repeat", "background-position", "background-size"},
 		"font":            {"font-style", "font-weight", "font-size", "line-height", "font-family"},
 		"flex":            {"flex-grow", "flex-shrink", "flex-basis"},
 		"flex-flow":       {"flex-direction", "flex-wrap"},
@@ -138,13 +138,7 @@ func expandInto(buf []Declaration, prop, val string, imp bool) []Declaration {
 			emit("border-radius", t[0])
 		}
 	case "background":
-		col := "transparent"
-		for _, t := range splitTopWS(val) {
-			if _, ok := ParseColor(t); ok {
-				col = t
-			}
-		}
-		emit("background-color", col)
+		expandBackground(val, emit)
 	case "font":
 		expandFont(val, emit)
 	case "flex":
