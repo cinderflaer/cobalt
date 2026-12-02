@@ -1886,3 +1886,76 @@ func TestHoverColorsBrighterThanSurfaces(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedPictureIconsDecodeAndTint(t *testing.T) {
+	expectedFiles := []string{
+		"assets/icons/sidebar.png",
+		"assets/icons/back.png",
+		"assets/icons/forward.png",
+		"assets/icons/reload.png",
+		"assets/icons/close.png",
+		"assets/icons/plus.png",
+		"assets/icons/pin.png",
+		"assets/icons/poison.png",
+		"assets/icons/mods.png",
+		"assets/icons/speed.png",
+		"assets/icons/home.png",
+		"assets/icons/search.png",
+	}
+
+	masks := loadIconMasks()
+	if len(masks) != len(expectedFiles) {
+		t.Fatalf("decoded %d icon masks, want %d", len(masks), len(expectedFiles))
+	}
+
+	corners := []image.Point{{0, 0}, {63, 0}, {0, 63}, {63, 63}}
+	for _, path := range expectedFiles {
+		mask, ok := masks[path]
+		if !ok || mask == nil {
+			t.Fatalf("missing decoded icon mask for %s", path)
+		}
+		if sz := mask.Bounds().Size(); sz != image.Pt(64, 64) {
+			t.Errorf("%s size=%v, want 64x64", path, sz)
+		}
+		for _, pt := range corners {
+			if a := mask.NRGBAAt(pt.X, pt.Y).A; a != 0 {
+				t.Errorf("%s corner %v alpha=%d, want 0 (transparent)", path, pt, a)
+			}
+		}
+		nonZero := 0
+		for y := 0; y < 64; y++ {
+			for x := 0; x < 64; x++ {
+				if mask.NRGBAAt(x, y).A > 0 {
+					nonZero++
+				}
+			}
+		}
+		if nonZero < 64 {
+			t.Errorf("%s has too few visible pixels (%d)", path, nonZero)
+		}
+	}
+
+	allKinds := []IconKind{
+		IconSidebar, IconBack, IconForward, IconReload,
+		IconStop, IconClose, IconPlus, IconPin,
+		IconPoison, IconMods, IconSpeed, IconHomeTab,
+		IconGlobe, IconSearch,
+	}
+
+	// Concurrent tint/render safety under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var ops op.Ops
+			col := color.NRGBA{R: uint8(180 + id*15), G: 210, B: 245, A: 255}
+			for _, kind := range allKinds {
+				DrawIcon(&ops, kind, 16, col)
+				DrawIcon(&ops, kind, 0, col)
+				DrawIcon(&ops, kind, 16, color.NRGBA{})
+			}
+		}(g)
+	}
+	wg.Wait()
+}

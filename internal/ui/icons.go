@@ -1,8 +1,13 @@
 package ui
 
 import (
+	"bytes"
+	"embed"
 	"image"
 	"image/color"
+	"image/draw"
+	"image/png"
+	"sync"
 
 	"gioui.org/f32"
 	"gioui.org/layout"
@@ -12,7 +17,11 @@ import (
 	"gioui.org/unit"
 )
 
-// IconKind identifies a vector icon drawn purely with Gio paths.
+//go:embed assets/icons/*.png
+var iconAssetsFS embed.FS
+
+// IconKind identifies a monochrome UI icon rendered from embedded 64x64 transparent
+// PNG assets (tinted dynamically to the requested color) or vector fallback.
 type IconKind uint8
 
 const (
@@ -52,6 +61,129 @@ func TabIcon(tab *Tab) IconKind {
 	}
 }
 
+var iconAssetFiles = map[IconKind]string{
+	IconSidebar: "assets/icons/sidebar.png",
+	IconBack:    "assets/icons/back.png",
+	IconForward: "assets/icons/forward.png",
+	IconReload:  "assets/icons/reload.png",
+	IconStop:    "assets/icons/close.png",
+	IconClose:   "assets/icons/close.png",
+	IconPlus:    "assets/icons/plus.png",
+	IconPin:     "assets/icons/pin.png",
+	IconPoison:  "assets/icons/poison.png",
+	IconMods:    "assets/icons/mods.png",
+	IconSpeed:   "assets/icons/speed.png",
+	IconHomeTab: "assets/icons/home.png",
+	IconSearch:  "assets/icons/search.png",
+}
+
+type iconCacheKey struct {
+	file string
+	col  color.NRGBA
+}
+
+type tintedIconEntry struct {
+	op   paint.ImageOp
+	size image.Point
+}
+
+const maxTintedIconCache = 256
+
+var (
+	iconMasksOnce sync.Once
+	iconMasks     map[string]*image.NRGBA
+
+	tintedIconMu    sync.Mutex
+	tintedIconCache = make(map[iconCacheKey]tintedIconEntry, 64)
+)
+
+func loadIconMasks() map[string]*image.NRGBA {
+	iconMasksOnce.Do(func() {
+		iconMasks = make(map[string]*image.NRGBA, 12)
+		for _, path := range iconAssetFiles {
+			if _, exists := iconMasks[path]; exists {
+				continue
+			}
+			data, err := iconAssetsFS.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			decoded, err := png.Decode(bytes.NewReader(data))
+			if err != nil {
+				continue
+			}
+			b := decoded.Bounds()
+			nrgba, ok := decoded.(*image.NRGBA)
+			if !ok || b.Min != (image.Point{}) {
+				nrgba = image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+				draw.Draw(nrgba, nrgba.Bounds(), decoded, b.Min, draw.Src)
+			}
+			iconMasks[path] = nrgba
+		}
+	})
+	return iconMasks
+}
+
+func getTintedIconOp(kind IconKind, col color.NRGBA) (paint.ImageOp, image.Point, bool) {
+	path, ok := iconAssetFiles[kind]
+	if !ok {
+		return paint.ImageOp{}, image.Point{}, false
+	}
+	masks := loadIconMasks()
+	mask, ok := masks[path]
+	if !ok || mask == nil {
+		return paint.ImageOp{}, image.Point{}, false
+	}
+
+	key := iconCacheKey{file: path, col: col}
+	tintedIconMu.Lock()
+	if entry, hit := tintedIconCache[key]; hit {
+		tintedIconMu.Unlock()
+		return entry.op, entry.size, true
+	}
+	tintedIconMu.Unlock()
+
+	b := mask.Bounds()
+	w, h := b.Dx(), b.Dy()
+	tinted := image.NewNRGBA(image.Rect(0, 0, w, h))
+	srcPix := mask.Pix
+	dstPix := tinted.Pix
+	cr, cg, cb := col.R, col.G, col.B
+	ca := uint16(col.A)
+	for y := 0; y < h; y++ {
+		sOff := y * mask.Stride
+		dOff := y * tinted.Stride
+		for x := 0; x < w; x++ {
+			maskA := uint16(srcPix[sOff+x*4+3])
+			if maskA == 0 {
+				continue
+			}
+			a := uint8((maskA*ca + 127) / 255)
+			if a == 0 {
+				continue
+			}
+			di := dOff + x*4
+			dstPix[di] = cr
+			dstPix[di+1] = cg
+			dstPix[di+2] = cb
+			dstPix[di+3] = a
+		}
+	}
+
+	imgOp := paint.NewImageOp(tinted)
+	imgOp.Filter = paint.FilterLinear
+	sz := image.Pt(w, h)
+
+	tintedIconMu.Lock()
+	if len(tintedIconCache) >= maxTintedIconCache {
+		clear(tintedIconCache)
+	}
+	tintedIconCache[key] = tintedIconEntry{op: imgOp, size: sz}
+	tintedIconMu.Unlock()
+
+	return imgOp, sz, true
+}
+
 type iconPath struct {
 	ops   *op.Ops
 	p     clip.Path
@@ -63,34 +195,16 @@ func (ip *iconPath) move(x, y float32)         { ip.p.MoveTo(ip.pt(x, y)) }
 func (ip *iconPath) line(x, y float32)         { ip.p.LineTo(ip.pt(x, y)) }
 func (ip *iconPath) quad(cx, cy, x, y float32) { ip.p.QuadTo(ip.pt(cx, cy), ip.pt(x, y)) }
 
-// circle approximates a circle with 4 cubic segments (24-unit grid coordinates).
 func (ip *iconPath) circle(cx, cy, r float32) {
-	ip.oval(cx, cy, r, r)
-}
-
-func (ip *iconPath) oval(cx, cy, rx, ry float32) {
 	const k = 0.5523
-	ip.move(cx+rx, cy)
+	ip.move(cx+r, cy)
 	c := func(x1, y1, x2, y2, x, y float32) {
 		ip.p.CubeTo(ip.pt(x1, y1), ip.pt(x2, y2), ip.pt(x, y))
 	}
-	c(cx+rx, cy+k*ry, cx+k*rx, cy+ry, cx, cy+ry)
-	c(cx-k*rx, cy+ry, cx-rx, cy+k*ry, cx-rx, cy)
-	c(cx-rx, cy-k*ry, cx-k*rx, cy-ry, cx, cy-ry)
-	c(cx+k*rx, cy-ry, cx+rx, cy-k*ry, cx+rx, cy)
-	ip.p.Close()
-}
-
-func (ip *iconPath) rrect(x, y, w, h, r float32) {
-	ip.move(x+r, y)
-	ip.line(x+w-r, y)
-	ip.quad(x+w, y, x+w, y+r)
-	ip.line(x+w, y+h-r)
-	ip.quad(x+w, y+h, x+w-r, y+h)
-	ip.line(x+r, y+h)
-	ip.quad(x, y+h, x, y+h-r)
-	ip.line(x, y+r)
-	ip.quad(x, y, x+r, y)
+	c(cx+r, cy+k*r, cx+k*r, cy+r, cx, cy+r)
+	c(cx-k*r, cy+r, cx-r, cy+k*r, cx-r, cy)
+	c(cx-r, cy-k*r, cx-k*r, cy-r, cx, cy-r)
+	c(cx+k*r, cy-r, cx+r, cy-k*r, cx+r, cy)
 	ip.p.Close()
 }
 
@@ -100,154 +214,40 @@ func (ip *iconPath) stroke(width float32, col color.NRGBA) {
 	ip.p.Begin(ip.ops)
 }
 
-func (ip *iconPath) fill(col color.NRGBA) {
-	spec := ip.p.End()
-	paint.FillShape(ip.ops, col, clip.Outline{Path: spec}.Op())
-	ip.p.Begin(ip.ops)
-}
-
-// DrawIcon paints icon kind in a sizePx square at the current origin (24-unit design grid).
-func DrawIcon(ops *op.Ops, kind IconKind, sizePx int, col color.NRGBA) {
-	if sizePx <= 0 {
-		return
-	}
+func drawVectorGlobe(ops *op.Ops, sizePx int, col color.NRGBA) {
 	ip := &iconPath{ops: ops, scale: float32(sizePx) / 24}
 	ip.p.Begin(ops)
-	sw := float32(1.55)
-	switch kind {
-	case IconSidebar:
-		ip.rrect(3, 4.5, 18, 15, 3)
-		ip.stroke(sw, col)
-		ip.move(9, 4.8)
-		ip.line(9, 19.2)
-		ip.stroke(sw, col)
-		// Subtle sidebar indicator ticks inside left pane.
-		ip.move(5.2, 8.5)
-		ip.line(7.0, 8.5)
-		ip.move(5.2, 11.5)
-		ip.line(7.0, 11.5)
-		ip.stroke(1.25, col)
-	case IconBack:
-		ip.move(19, 12)
-		ip.line(5.8, 12)
-		ip.move(11.2, 6.6)
-		ip.line(5.8, 12)
-		ip.line(11.2, 17.4)
-		ip.stroke(sw, col)
-	case IconForward:
-		ip.move(5, 12)
-		ip.line(18.2, 12)
-		ip.move(12.8, 6.6)
-		ip.line(18.2, 12)
-		ip.line(12.8, 17.4)
-		ip.stroke(sw, col)
-	case IconReload:
-		// Crisp ~295 degree arc with clean small arrowhead.
-		ip.move(18.2, 8.2)
-		ip.p.CubeTo(ip.pt(16.6, 5.7), ip.pt(14.5, 4.8), ip.pt(12, 4.8))
-		ip.p.CubeTo(ip.pt(8.0, 4.8), ip.pt(4.8, 8.0), ip.pt(4.8, 12))
-		ip.p.CubeTo(ip.pt(4.8, 16.0), ip.pt(8.0, 19.2), ip.pt(12, 19.2))
-		ip.p.CubeTo(ip.pt(15.3, 19.2), ip.pt(18.0, 17.1), ip.pt(18.9, 14.1))
-		ip.stroke(sw, col)
-		ip.move(18.8, 4.4)
-		ip.line(18.5, 8.6)
-		ip.line(14.3, 8.3)
-		ip.stroke(sw, col)
-	case IconStop:
-		ip.move(6.8, 6.8)
-		ip.line(17.2, 17.2)
-		ip.move(17.2, 6.8)
-		ip.line(6.8, 17.2)
-		ip.stroke(1.8, col)
-	case IconClose:
-		// Crisp bold × glyph (~1.8dp stroke at 13dp, generous span inside 24-unit grid).
-		ip.move(4.2, 4.2)
-		ip.line(19.8, 19.8)
-		ip.move(19.8, 4.2)
-		ip.line(4.2, 19.8)
-		ip.stroke(3.35, col)
-	case IconPlus:
-		ip.move(12, 5.5)
-		ip.line(12, 18.5)
-		ip.move(5.5, 12)
-		ip.line(18.5, 12)
-		ip.stroke(sw, col)
-	case IconPin:
-		// Clean tilted 45-degree pushpin glyph.
-		ip.move(13.8, 4.4)
-		ip.line(19.6, 10.2)
-		ip.move(15.2, 5.8)
-		ip.line(11.4, 9.6)
-		ip.move(18.2, 8.8)
-		ip.line(14.4, 12.6)
-		ip.move(8.2, 9.0)
-		ip.line(15.0, 15.8)
-		ip.move(11.4, 12.6)
-		ip.line(4.8, 19.2)
-		ip.stroke(1.85, col)
-	case IconHomeTab:
-		// Serene minimal Cobalt compass/orbital emblem.
-		ip.circle(12, 12, 8.2)
-		ip.stroke(1.4, col)
-		// Subtle diamond compass needle inside ring.
-		ip.move(12, 7.2)
-		ip.line(14.0, 12.0)
-		ip.line(12, 16.8)
-		ip.line(10.0, 12.0)
-		ip.p.Close()
-		ip.stroke(1.25, col)
-		ip.circle(12, 12, 1.4)
-		ip.fill(col)
-	case IconGlobe:
-		ip.circle(12, 12, 8.2)
-		ip.stroke(1.45, col)
-		ip.move(4.2, 12)
-		ip.line(19.8, 12)
-		ip.move(12, 3.8)
-		ip.quad(7.6, 12, 12, 20.2)
-		ip.move(12, 3.8)
-		ip.quad(16.4, 12, 12, 20.2)
-		ip.stroke(1.2, col)
-	case IconPoison:
-		ip.move(12, 3.4)
-		ip.line(19.2, 6.4)
-		ip.quad(19.2, 14.6, 12, 20.6)
-		ip.quad(4.8, 14.6, 4.8, 6.4)
-		ip.p.Close()
-		ip.stroke(1.85, col)
-		ip.circle(12, 11.6, 2.2)
-		ip.fill(col)
-	case IconMods:
-		ip.move(3.8, 5.5)
-		ip.line(20.2, 5.5)
-		ip.move(3.8, 12)
-		ip.line(20.2, 12)
-		ip.move(3.8, 18.5)
-		ip.line(20.2, 18.5)
-		ip.stroke(1.75, col)
-		ip.circle(9.0, 5.5, 2.3)
-		ip.fill(col)
-		ip.circle(15.2, 12, 2.3)
-		ip.fill(col)
-		ip.circle(8.4, 18.5, 2.3)
-		ip.fill(col)
-	case IconSpeed:
-		ip.move(13.5, 2.8)
-		ip.line(5.8, 13.4)
-		ip.line(11.4, 13.4)
-		ip.line(10.5, 21.2)
-		ip.line(18.2, 10.6)
-		ip.line(12.6, 10.6)
-		ip.p.Close()
-		ip.fill(col)
-	case IconSearch:
-		ip.circle(10.5, 10.5, 6.2)
-		ip.stroke(1.7, col)
-		ip.move(15.1, 15.1)
-		ip.line(19.8, 19.8)
-		ip.stroke(1.85, col)
+	ip.circle(12, 12, 8.2)
+	ip.stroke(1.45, col)
+	ip.move(4.2, 12)
+	ip.line(19.8, 12)
+	ip.move(12, 3.8)
+	ip.quad(7.6, 12, 12, 20.2)
+	ip.move(12, 3.8)
+	ip.quad(16.4, 12, 12, 20.2)
+	ip.stroke(1.2, col)
+	ip.p.End()
+}
+
+// DrawIcon paints icon kind in a sizePx square at the current origin.
+// Built-in UI icons render from embedded 64x64 transparent PNG assets tinted to col;
+// IconGlobe uses a crisp monochrome vector fallback for websites without favicons.
+func DrawIcon(ops *op.Ops, kind IconKind, sizePx int, col color.NRGBA) {
+	if sizePx <= 0 || col.A == 0 {
+		return
 	}
-	ip.p.End() // discard any trailing empty path
+	if kind != IconGlobe {
+		if imgOp, sz, ok := getTintedIconOp(kind, col); ok && sz.X > 0 && sz.Y > 0 {
+			defer clip.Rect(image.Rect(0, 0, sizePx, sizePx)).Push(ops).Pop()
+			sx := float32(sizePx) / float32(sz.X)
+			sy := float32(sizePx) / float32(sz.Y)
+			defer op.Affine(f32.Affine2D{}.Scale(f32.Pt(0, 0), f32.Pt(sx, sy))).Push(ops).Pop()
+			imgOp.Add(ops)
+			paint.PaintOp{}.Add(ops)
+			return
+		}
+	}
+	drawVectorGlobe(ops, sizePx, col)
 }
 
 // DrawFavicon renders a decoded website favicon scaled crisply into a sizePx square
