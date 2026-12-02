@@ -98,13 +98,38 @@ func parseNumber(s string) (float64, string, bool) {
 	return f, s[i:], true
 }
 
+const (
+	maxCalcDepth = 32
+	maxCSSLength = 1e6
+)
+
+func clampFinite32(f float64) (float32, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	if f > maxCSSLength {
+		f = maxCSSLength
+	} else if f < -maxCSSLength {
+		f = -maxCSSLength
+	}
+	v := float32(f)
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		return 0, false
+	}
+	return v, true
+}
+
 // ParseNumber parses a plain unitless number.
 func ParseNumber(raw string) (float32, bool) {
 	f, rest, ok := parseNumber(strings.TrimSpace(raw))
 	if !ok || rest != "" {
 		return 0, false
 	}
-	return float32(f), true
+	v := float32(f)
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		return 0, false
+	}
+	return v, true
 }
 
 // ParseLength parses a length, percentage, `auto`, `none` or simple calc().
@@ -116,7 +141,7 @@ func ParseLength(raw string) (Length, bool) {
 	if len(s) > 5 && (s[0] == 'c' || s[0] == 'C') {
 		ls := strings.ToLower(s)
 		if strings.HasPrefix(ls, "calc(") && strings.HasSuffix(ls, ")") {
-			return parseCalc(ls[5 : len(ls)-1])
+			return parseCalc(ls[5:len(ls)-1], 0)
 		}
 	}
 	f, rest, ok := parseNumber(s)
@@ -129,7 +154,10 @@ func ParseLength(raw string) (Length, bool) {
 		}
 		return Length{}, false
 	}
-	v := float32(f)
+	v, ok := clampFinite32(f)
+	if !ok {
+		return Length{}, false
+	}
 	switch strings.ToLower(rest) {
 	case "":
 		if f == 0 {
@@ -170,7 +198,10 @@ func ParseLength(raw string) (Length, bool) {
 
 // parseCalc evaluates a flat a+b / a-b / a*n / a/n expression. Terms must share a
 // unit (em/rem/pt/px mix is converted to px). Mixed percent+absolute is rejected.
-func parseCalc(expr string) (Length, bool) {
+func parseCalc(expr string, depth int) (Length, bool) {
+	if depth > maxCalcDepth {
+		return Length{}, false
+	}
 	expr = strings.TrimSpace(expr)
 	// strip redundant outer parens
 	for strings.HasPrefix(expr, "(") && strings.HasSuffix(expr, ")") && balancedInner(expr) {
@@ -193,13 +224,13 @@ func parseCalc(expr string) (Length, bool) {
 		}
 		var cur Length
 		if strings.HasPrefix(t, "(") && strings.HasSuffix(t, ")") {
-			l, ok := parseCalc(t[1 : len(t)-1])
+			l, ok := parseCalc(t[1:len(t)-1], depth+1)
 			if !ok {
 				return Length{}, false
 			}
 			cur = l
 		} else if strings.HasPrefix(t, "calc(") && strings.HasSuffix(t, ")") {
-			l, ok := parseCalc(t[5 : len(t)-1])
+			l, ok := parseCalc(t[5:len(t)-1], depth+1)
 			if !ok {
 				return Length{}, false
 			}
@@ -249,9 +280,19 @@ func parseCalc(expr string) (Length, bool) {
 		default:
 			return Length{}, false
 		}
+		if v, ok := clampFinite32(float64(acc.Value)); ok {
+			acc.Value = v
+		} else {
+			return Length{}, false
+		}
 		pendingOp = 0
 	}
 	if acc.Unit == UnitNone {
+		return Length{}, false
+	}
+	if v, ok := clampFinite32(float64(acc.Value)); ok {
+		acc.Value = v
+	} else {
 		return Length{}, false
 	}
 	return acc, have

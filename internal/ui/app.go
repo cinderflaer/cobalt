@@ -288,6 +288,16 @@ func (a *BrowserApp) Navigate(rawInput string) {
 	a.invalidate()
 }
 
+// navigateFromPage enforces page-initiated navigation privilege boundaries (e.g.
+// untrusted web pages may not navigate to cobalt://, file:, or javascript:).
+func (a *BrowserApp) navigateFromPage(rawTarget string) {
+	tab := a.state.CurrentTab()
+	if tab == nil || !AllowPageInitiatedNavigation(tab.Page.URL, rawTarget) {
+		return
+	}
+	a.Navigate(rawTarget)
+}
+
 // Reload reloads the active tab (or stops loading if currently fetching).
 func (a *BrowserApp) ReloadOrStop() {
 	tab := a.state.CurrentTab()
@@ -496,6 +506,9 @@ func (a *BrowserApp) startAsyncLoad(tab *Tab, targetURL, method string, body []b
 
 		cssFetcher := func(rawCSSURL string) ([]byte, error) {
 			resolved := ResolveRelativeURL(finalURL, rawCSSURL)
+			if !IsWebURL(resolved) {
+				return nil, fmt.Errorf("ui: blocked stylesheet subresource scheme %q", resolved)
+			}
 			cssMu.Lock()
 			if cached, ok := localCSSCache[resolved]; ok {
 				cssMu.Unlock()
@@ -739,7 +752,7 @@ func (a *BrowserApp) LayoutFrame(gtx layout.Context) layout.Dimensions {
 	}
 
 	viewportCB := ViewportCallbacks{
-		OnNavigate:   a.Navigate,
+		OnNavigate:   a.navigateFromPage,
 		OnSubmitForm: a.submitForm,
 		OnReload:     a.ReloadOrStop,
 		OnInvalidate: a.invalidate,

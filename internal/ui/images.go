@@ -24,6 +24,7 @@ const (
 	maxImagePixels     = 16 << 20 // 16 Mpx (~64 MiB RGBA)
 	maxCacheBytes      = 256 << 20
 	maxFailedEntries   = 4096
+	maxInflightImages  = 16
 )
 
 // decodeBounded decodes data only if its declared dimensions are sane.
@@ -138,7 +139,7 @@ func (c *ImageCache) GetOrFetch(ctx context.Context, imgURL string) (paint.Image
 		return paint.ImageOp{}, image.Point{}, false
 	}
 	c.mu.Lock()
-	if imgURL == "" || c.net == nil || c.inflight[imgURL] || c.failed[imgURL] {
+	if imgURL == "" || c.net == nil || c.inflight[imgURL] || c.failed[imgURL] || len(c.inflight) >= maxInflightImages {
 		c.mu.Unlock()
 		return paint.ImageOp{}, image.Point{}, false
 	}
@@ -189,5 +190,6 @@ func (c *ImageCache) Clear() {
 	defer c.mu.Unlock()
 	c.items = map[string]cachedImage{}
 	c.order = nil
+	c.bytesUsed = 0
 	c.failed = map[string]bool{}
 }

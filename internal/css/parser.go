@@ -107,6 +107,12 @@ func scanPrelude(s string, i int) (int, byte) {
 	return len(s), 0
 }
 
+const (
+	maxRuleNestingDepth = 32
+	maxStylesheetRules  = 100000
+	maxDeclsPerRule     = 4096
+)
+
 type parseState struct{ order int }
 
 // ParseStylesheet parses CSS source into a Stylesheet. It never fails; invalid
@@ -115,14 +121,17 @@ func ParseStylesheet(src []byte) *Stylesheet {
 	s := stripComments(src)
 	st := &parseState{order: 1}
 	sh := &Stylesheet{}
-	parseRuleList(s, st, &sh.Rules, &sh.Media)
+	parseRuleList(s, st, &sh.Rules, &sh.Media, 0)
 	sh.Count = st.order
 	return sh
 }
 
-func parseRuleList(s string, st *parseState, rules *[]*Rule, media *[]*MediaBlock) {
+func parseRuleList(s string, st *parseState, rules *[]*Rule, media *[]*MediaBlock, depth int) {
+	if depth > maxRuleNestingDepth {
+		return
+	}
 	i := 0
-	for i < len(s) {
+	for i < len(s) && st.order <= maxStylesheetRules {
 		for i < len(s) && isWS(s[i]) {
 			i++
 		}
@@ -155,14 +164,14 @@ func parseRuleList(s string, st *parseState, rules *[]*Rule, media *[]*MediaBloc
 			case "media":
 				mb := &MediaBlock{Query: prelude, Queries: ParseMediaQueries(prelude), Order: st.order}
 				st.order++
-				parseRuleList(body, st, &mb.Rules, &mb.Children)
+				parseRuleList(body, st, &mb.Rules, &mb.Children, depth+1)
 				*media = append(*media, mb)
 			case "supports":
 				if !strings.HasPrefix(strings.ToLower(prelude), "not") {
-					parseRuleList(body, st, rules, media)
+					parseRuleList(body, st, rules, media, depth+1)
 				}
 			case "layer", "container", "document", "scope":
-				parseRuleList(body, st, rules, media)
+				parseRuleList(body, st, rules, media, depth+1)
 			}
 			continue
 		}
@@ -206,7 +215,7 @@ func parseDeclarations(body string) []Declaration {
 	hasBrace := false
 	flush := func(end int) {
 		chunk := body[start:end]
-		if !hasBrace {
+		if !hasBrace && len(out) < maxDeclsPerRule {
 			if d, ok := parseDeclaration(chunk); ok {
 				out = append(out, d)
 			}

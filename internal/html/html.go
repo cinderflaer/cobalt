@@ -2,9 +2,17 @@
 package html
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/cinderflaer/cobalt/internal/dom"
+)
+
+// Defensive parser limits preventing stack exhaustion and quadratic/OOM DoS.
+const (
+	MaxDOMDepth        = 512
+	MaxDOMNodes        = 250000
+	MaxAttrsPerElement = 512
 )
 
 // StyleSource is a stylesheet reference in document order.
@@ -53,7 +61,15 @@ func (p *parser) top() dom.NodeID {
 	return p.doc.Root
 }
 
-func (p *parser) push(id dom.NodeID, t dom.TagAtom) { p.stack = append(p.stack, entry{id, t}) }
+func (p *parser) push(id dom.NodeID, t dom.TagAtom) {
+	if len(p.stack) < MaxDOMDepth {
+		p.stack = append(p.stack, entry{id, t})
+	}
+}
+
+func (p *parser) canAllocNode() bool {
+	return len(p.doc.Nodes) < MaxDOMNodes
+}
 
 func (p *parser) popTo(i int) { p.stack = p.stack[:i] }
 
@@ -120,6 +136,9 @@ func (p *parser) appendText(t string) {
 		p.doc.Nodes[lc].Data += t
 		return
 	}
+	if !p.canAllocNode() {
+		return
+	}
 	p.doc.AppendChild(parent, p.doc.NewText(t))
 }
 
@@ -176,8 +195,7 @@ func (p *parser) markup(i int) int {
 }
 
 func (p *parser) comment(data string) {
-	if p.doc.HTML == dom.NoNode && p.doc.Body == dom.NoNode {
-		p.doc.AppendChild(p.top(), p.doc.NewComment(data))
+	if !p.canAllocNode() {
 		return
 	}
 	p.doc.AppendChild(p.top(), p.doc.NewComment(data))
@@ -310,15 +328,17 @@ func (p *parser) startTag(i int) int {
 				val = decodeEntities(val, true)
 			}
 		}
-		dup := false
-		for _, a := range p.attrs {
-			if a.Name == name {
-				dup = true
-				break
+		if len(p.attrs) < MaxAttrsPerElement {
+			dup := false
+			for _, a := range p.attrs {
+				if a.Name == name {
+					dup = true
+					break
+				}
 			}
-		}
-		if !dup {
-			p.attrs = append(p.attrs, dom.Attr{Name: name, Value: val})
+			if !dup {
+				p.attrs = append(p.attrs, dom.Attr{Name: name, Value: val})
+			}
 		}
 	}
 	custom := ""
@@ -515,6 +535,9 @@ func (p *parser) open(tag dom.TagAtom, custom string, selfClose bool) {
 		}
 	}
 	p.implicitClose(tag)
+	if !p.canAllocNode() {
+		return
+	}
 	id := d.NewElement(tag, custom)
 	d.AppendChild(p.top(), id)
 	d.AddAttrsBulk(id, p.attrs)
@@ -522,7 +545,9 @@ func (p *parser) open(tag dom.TagAtom, custom string, selfClose bool) {
 	switch tag {
 	case dom.TagBase:
 		if d.BaseHref == "" {
-			d.BaseHref = d.Attr(id, "href")
+			if href := strings.TrimSpace(d.Attr(id, "href")); isSafeBaseHref(href) {
+				d.BaseHref = href
+			}
 		}
 	case dom.TagLink:
 		if d.FaviconURL == "" && hasToken(d.Attr(id, "rel"), "icon") {
@@ -533,6 +558,24 @@ func (p *parser) open(tag dom.TagAtom, custom string, selfClose bool) {
 		return
 	}
 	p.push(id, tag)
+}
+
+// isSafeBaseHref accepts relative URLs and http(s) absolute URLs, rejecting
+// privileged or script schemes (cobalt:, file:, javascript:, data:, etc.).
+func isSafeBaseHref(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "", "http", "https":
+		return true
+	default:
+		return false
+	}
 }
 
 func hasToken(v, tok string) bool {

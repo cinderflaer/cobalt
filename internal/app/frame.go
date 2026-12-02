@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -182,7 +184,7 @@ func (f *Frame) LoadPage(ctx context.Context, rawURL string, viewportWidth float
 	if targetURL == "" {
 		return nil, errors.New("frame: empty URL")
 	}
-	if viewportWidth <= 0 {
+	if viewportWidth <= 0 || math.IsNaN(float64(viewportWidth)) || math.IsInf(float64(viewportWidth), 0) {
 		viewportWidth = float32(f.Config.UI.WindowWidth)
 		if viewportWidth <= 0 {
 			viewportWidth = 1280
@@ -320,6 +322,9 @@ func (f *Frame) LoadPage(ctx context.Context, rawURL string, viewportWidth float
 
 	cssFetcher := func(rawCSSURL string) ([]byte, error) {
 		resolved := layout.ResolveURL(finalURL, rawCSSURL)
+		if u, err := url.Parse(resolved); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("frame: blocked stylesheet subresource scheme %q", resolved)
+		}
 		cssMu.Lock()
 		if cached, ok := localCSS[resolved]; ok {
 			cssMu.Unlock()

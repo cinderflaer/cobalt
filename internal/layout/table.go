@@ -41,6 +41,8 @@ type tmodel struct {
 	spacing float32
 }
 
+const maxTableCols = 1000
+
 func atoiAttr(c *ctx, id dom.NodeID, name string, def int) int {
 	v := strings.TrimSpace(c.attr(id, name))
 	if v == "" {
@@ -50,7 +52,7 @@ func atoiAttr(c *ctx, id dom.NodeID, name string, def int) int {
 	if err != nil || n < 1 {
 		return def
 	}
-	return min(n, 1000)
+	return min(n, maxTableCols)
 }
 
 func (c *ctx) buildTable(id dom.NodeID) *tmodel {
@@ -82,8 +84,15 @@ func (c *ctx) buildTable(id dom.NodeID) *tmodel {
 			for col < len(occ) && occ[col] > 0 {
 				col++
 			}
+			if col >= maxTableCols {
+				break
+			}
+			cs0 := atoiAttr(c, ch, "colspan", 1)
+			if col+cs0 > maxTableCols {
+				cs0 = maxTableCols - col
+			}
 			cell := tcell{id: ch, cs: ccs, col: col,
-				cs0: atoiAttr(c, ch, "colspan", 1), rs: atoiAttr(c, ch, "rowspan", 1)}
+				cs0: cs0, rs: atoiAttr(c, ch, "rowspan", 1)}
 			cell.mn, cell.mx = c.boxIntrinsic(ch)
 			if !ccs.Width.IsAuto() {
 				if ccs.Width.Unit == css.UnitPercent {

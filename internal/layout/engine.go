@@ -3,6 +3,7 @@
 package layout
 
 import (
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -74,12 +75,14 @@ func (e *Engine) layoutDoc(doc *dom.Document, baseURL string, cssFetcher types.C
 	if doc == nil {
 		return nil, errNilDoc
 	}
-	if vw <= 0 {
+	if vw <= 0 || math.IsNaN(float64(vw)) || math.IsInf(float64(vw), 0) {
 		vw = 1024
 	}
 	base := baseURL
 	if doc.BaseHref != "" {
-		base = ResolveURL(baseURL, doc.BaseHref)
+		if cand := ResolveURL(baseURL, doc.BaseHref); isSafeSubresourceURL(cand) {
+			base = cand
+		}
 	}
 
 	// ---- stylesheets ----
@@ -143,7 +146,7 @@ func imageURLs(doc *dom.Document, base string) []string {
 	seen := make(map[string]struct{}, len(raw))
 	for _, r := range raw {
 		u := ResolveURL(base, strings.TrimSpace(r))
-		if u == "" {
+		if u == "" || !isSafeSubresourceURL(u) {
 			continue
 		}
 		if _, ok := seen[u]; ok {
@@ -155,7 +158,25 @@ func imageURLs(doc *dom.Document, base string) []string {
 	return out
 }
 
-const maxParallelFetch = 8
+const (
+	maxParallelFetch       = 8
+	maxExternalStylesheets = 64
+)
+
+// isSafeSubresourceURL allows relative URLs and http(s) URLs, rejecting privileged
+// or dangerous schemes (cobalt:, file:, javascript:, data:, etc.) in web documents.
+func isSafeSubresourceURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "", "http", "https":
+		return true
+	default:
+		return false
+	}
+}
 
 // collectSheets gathers document stylesheets in exact document order (fetching
 // external ones concurrently), followed by injected mod CSS.
@@ -163,6 +184,7 @@ func collectSheets(doc *dom.Document, base string, fetch types.CSSFetcher, env c
 	sources := html.ExtractStyleSources(doc)
 	slots := make([]*css.Stylesheet, len(sources))
 	var fetched int32
+	var queued int
 	var wg sync.WaitGroup
 	var sem chan struct{}
 	for i := range sources {
@@ -178,13 +200,17 @@ func collectSheets(doc *dom.Document, base string, fetch types.CSSFetcher, env c
 			}
 			continue
 		}
-		if fetch == nil {
+		if fetch == nil || queued >= maxExternalStylesheets {
 			continue
 		}
+		u := ResolveURL(base, s.Href)
+		if !isSafeSubresourceURL(u) {
+			continue
+		}
+		queued++
 		if sem == nil {
 			sem = make(chan struct{}, maxParallelFetch)
 		}
-		u := ResolveURL(base, s.Href)
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(i int, u string) {
