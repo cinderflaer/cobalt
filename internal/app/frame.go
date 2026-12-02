@@ -31,8 +31,8 @@ const (
 	CoreModDataPoisoning   = "data-poisoning"
 )
 
-type subresourcePrefetcher interface {
-	PreFetchSubresources(ctx context.Context, htmlBytes []byte, baseURL string) int
+type subresourceBatchFetcher interface {
+	FetchBatch(ctx context.Context, reqs []*types.FetchRequest) ([]*types.FetchResponse, []error)
 }
 
 // Frame is Cobalt's microkernel host connecting networking, data poisoning,
@@ -274,19 +274,20 @@ func (f *Frame) LoadPage(ctx context.Context, rawURL string, viewportWidth float
 	htmlBytes := resp.Body
 
 	// 3. Kick off async subresource prefetching (stylesheets & images) to warm the HTTP cache
-	// while response/DOM hooks and HTML parsing execute in parallel.
+	// while response/DOM hooks and HTML parsing execute in parallel. Every prefetched request
+	// passes through ModManager.RunRequestHooks so uBlock/privacy/user mods are always enforced.
 	var prefetchWG sync.WaitGroup
 	prefetchCtx, prefetchCancel := context.WithCancel(ctx)
 	defer func() {
 		prefetchCancel()
 		prefetchWG.Wait()
 	}()
-	if pf, ok := f.NetClient.(subresourcePrefetcher); ok && len(htmlBytes) > 0 && !resp.ShortCircuited {
+	if bf, ok := f.NetClient.(subresourceBatchFetcher); ok && f.Config.Net.EnableHTTPCache && len(htmlBytes) > 0 && !resp.ShortCircuited {
 		htmlSnapshot := htmlBytes
 		prefetchWG.Add(1)
 		go func() {
 			defer prefetchWG.Done()
-			pf.PreFetchSubresources(prefetchCtx, htmlSnapshot, finalURL)
+			f.prefetchSubresources(prefetchCtx, bf, htmlSnapshot, finalURL)
 		}()
 	}
 
@@ -437,6 +438,53 @@ func (f *Frame) Close() error {
 		}
 	})
 	return err
+}
+
+func (f *Frame) prefetchSubresources(ctx context.Context, bf subresourceBatchFetcher, htmlBytes []byte, baseURL string) {
+	subs := cnet.PreScanSubresources(htmlBytes, baseURL)
+	if len(subs) == 0 {
+		return
+	}
+	reqs := make([]*types.FetchRequest, 0, len(subs))
+	for _, s := range subs {
+		target := s.URL
+		headers := make(http.Header)
+		resType := "image"
+		accept := "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
+		if s.Kind == cnet.ResourceStylesheet {
+			resType = "stylesheet"
+			accept = "text/css,*/*;q=0.1"
+		}
+		if f.ModManager != nil {
+			subHook := &types.ModHookContext{
+				URL:      target,
+				Method:   http.MethodGet,
+				Headers:  headers,
+				Metadata: map[string]string{"resource_type": resType, "page_url": baseURL},
+			}
+			_ = f.ModManager.RunRequestHooks(subHook)
+			if subHook.Cancel {
+				continue
+			}
+			if subHook.URL != "" {
+				target = subHook.URL
+			}
+			if subHook.Headers != nil {
+				headers = subHook.Headers
+			}
+		}
+		reqs = append(reqs, &types.FetchRequest{
+			URL:           target,
+			Method:        http.MethodGet,
+			Headers:       headers,
+			Referer:       baseURL,
+			Accept:        accept,
+			IsSubresource: true,
+		})
+	}
+	if len(reqs) > 0 {
+		bf.FetchBatch(ctx, reqs)
+	}
 }
 
 func elapsedMs(start time.Time) float64 {
