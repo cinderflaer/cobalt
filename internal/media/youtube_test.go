@@ -162,8 +162,8 @@ func TestWatchInline(t *testing.T) {
 	}
 	s := string(out)
 	for _, w := range []string{
-		`<video class="yt-player" poster="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" data-cobalt-play="https://www.youtube.com/watch?v=dQw4w9WgXcQ"></video>`,
-		`data-cobalt-play="https://www.youtube.com/watch?v=dQw4w9WgXcQ">&#9654; Play in Native Player (mpv)</a>`,
+		`<video class="yt-player" width="640" height="360" poster="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" data-cobalt-play="https://www.youtube.com/watch?v=dQw4w9WgXcQ"></video>`,
+		`<button class="yt-play" type="button" data-cobalt-play="https://www.youtube.com/watch?v=dQw4w9WgXcQ">&#9654; Play in Native Player (mpv)</button>`,
 		"Main &lt;script&gt;alert(1)&lt;/script&gt;", "Rick", "https://www.youtube.com/channel/UCabc123", "1,234,567 views", "3:33",
 		"Desc &lt;i&gt;x&lt;/i&gt;", "Related One", `https://www.youtube.com/watch?v=REL_1234567`, `data-cobalt-youtube="1"`,
 	} {
@@ -213,12 +213,15 @@ func TestWatchFallback(t *testing.T) {
 }
 
 func TestIdempotentAndForeign(t *testing.T) {
-	out, _ := EnhanceYouTubeHTML(context.Background(), "https://www.youtube.com/", []byte(`<script>var ytInitialData = {"x":[`+renderers(1, "videoRenderer")+`]};</script>`), nil)
-	if _, ok := EnhanceYouTubeHTML(context.Background(), "https://www.youtube.com/", out, nil); ok {
-		t.Error("re-enhanced")
+	out, ok := EnhanceYouTubeHTML(nil, "https://www.youtube.com/", []byte(`<script>var ytInitialData = {"x":[`+renderers(1, "videoRenderer")+`]};</script>`), nil)
+	if !ok {
+		t.Fatal("nil ctx should succeed")
 	}
-	if _, ok := EnhanceYouTubeHTML(context.Background(), "https://evil.com/", out, nil); ok {
-		t.Error("foreign host")
+	if got, ok := EnhanceYouTubeHTML(context.Background(), "https://www.youtube.com/", out, nil); ok || string(got) != string(out) {
+		t.Error("re-enhanced or altered original bytes")
+	}
+	if got, ok := EnhanceYouTubeHTML(context.Background(), "https://evil.com/", out, nil); ok || string(got) != string(out) {
+		t.Error("foreign host enhanced or altered original bytes")
 	}
 }
 

@@ -71,11 +71,14 @@ func IsYouTubeURL(rawURL string) bool {
 // carries no data (anonymous / EU consent requests). It returns false when the
 // URL is not YouTube or nothing renderable was found.
 func EnhanceYouTubeHTML(ctx context.Context, rawURL string, htmlBytes []byte, netClient types.NetClient) ([]byte, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !IsYouTubeURL(rawURL) {
-		return nil, false
+		return htmlBytes, false
 	}
 	if bytes.Contains(htmlBytes, []byte(`data-cobalt-youtube="1"`)) {
-		return nil, false
+		return htmlBytes, false
 	}
 	u, _ := url.Parse(strings.TrimSpace(rawURL))
 	host := strings.ToLower(u.Hostname())
@@ -86,7 +89,7 @@ func EnhanceYouTubeHTML(ctx context.Context, rawURL string, htmlBytes []byte, ne
 		return enhanceWatch(ctx, id, htmlBytes, netClient)
 	}
 	if strings.HasPrefix(path, "/watch") || host == "youtu.be" {
-		return nil, false
+		return htmlBytes, false
 	}
 
 	data := parseAssigned(htmlBytes, dataMarkers)
@@ -101,7 +104,7 @@ func EnhanceYouTubeHTML(ctx context.Context, rawURL string, htmlBytes []byte, ne
 		}
 	}
 	if len(videos) == 0 {
-		return nil, false
+		return htmlBytes, false
 	}
 	heading := "Recommended"
 	switch {
@@ -171,7 +174,7 @@ func enhanceWatch(ctx context.Context, id string, htmlBytes []byte, nc types.Net
 		}
 	}
 	if d.Title == "" && len(rel) == 0 {
-		return nil, false
+		return htmlBytes, false
 	}
 	title := d.Title
 	if title == "" {
@@ -181,8 +184,8 @@ func enhanceWatch(ctx context.Context, id string, htmlBytes []byte, nc types.Net
 	poster := "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg"
 	var b strings.Builder
 	b.WriteString(`<section class="yt-watch-hero">`)
-	b.WriteString(`<video class="yt-player" poster="` + poster + `" data-cobalt-play="` + playURL + `"></video>`)
-	b.WriteString(`<a class="yt-play" href="` + playURL + `" data-cobalt-play="` + playURL + `">&#9654; Play in Native Player (mpv)</a>`)
+	b.WriteString(`<video class="yt-player" width="640" height="360" poster="` + poster + `" data-cobalt-play="` + playURL + `"></video>`)
+	b.WriteString(`<button class="yt-play" type="button" data-cobalt-play="` + playURL + `">&#9654; Play in Native Player (mpv)</button>`)
 	b.WriteString(`<h1>` + html.EscapeString(title) + `</h1>`)
 	var meta []string
 	if d.Channel != "" {
@@ -342,26 +345,39 @@ func innerTubeSearch(ctx context.Context, nc types.NetClient, q string) []ytVide
 	return collectVideos(innerTubePost(ctx, nc, "search", map[string]any{"query": q}), maxFeedVideos)
 }
 
-func innerTubeHome(ctx context.Context, nc types.NetClient) []ytVideo {
-	best := innerTubeBrowse(ctx, nc, "FEtrending")
-	if len(best) >= minFeedVideos {
-		return best
+func mergeUniqueVideos(dst, src []ytVideo, limit int) []ytVideo {
+	seen := make(map[string]bool, len(dst))
+	for _, v := range dst {
+		seen[v.ID] = true
 	}
-	if v := innerTubeBrowse(ctx, nc, "FEexplore"); len(v) > len(best) {
-		best = v
-	}
-	if len(best) >= minFeedVideos {
-		return best
-	}
-	for _, q := range []string{"trending videos", "music tech gaming news"} {
-		if v := innerTubeSearch(ctx, nc, q); len(v) > len(best) {
-			best = v
+	for _, v := range src {
+		if len(dst) >= limit {
+			break
 		}
-		if len(best) >= minFeedVideos {
+		if !seen[v.ID] {
+			seen[v.ID] = true
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
+
+func innerTubeHome(ctx context.Context, nc types.NetClient) []ytVideo {
+	out := innerTubeBrowse(ctx, nc, "FEtrending")
+	if len(out) >= minFeedVideos {
+		return out
+	}
+	out = mergeUniqueVideos(out, innerTubeBrowse(ctx, nc, "FEexplore"), maxFeedVideos)
+	if len(out) >= minFeedVideos {
+		return out
+	}
+	for _, q := range []string{"trending", "technology", "music", "gaming"} {
+		out = mergeUniqueVideos(out, innerTubeSearch(ctx, nc, q), maxFeedVideos)
+		if len(out) >= minFeedVideos {
 			break
 		}
 	}
-	return best
+	return out
 }
 
 // ---- JSON extraction ----
@@ -686,25 +702,25 @@ func writeCard(b *strings.Builder, v ytVideo) {
 
 const ytStyle = `body{margin:0;padding:0;background:#0f0f0f;color:#f1f1f1;font-family:sans-serif;font-size:15px;line-height:1.5;}
 a{color:#3ea6ff;text-decoration:none;}a:hover{text-decoration:underline;}
-.yt-header{background:#0f0f0f;border-bottom:1px solid #272727;padding:12px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
-.yt-brand{display:inline-block;padding:3px 10px;background:#ff0000;color:#ffffff;border-radius:8px;font-size:16px;font-weight:bold;}
+.yt-header{background:linear-gradient(180deg,#181818,#0f0f0f);border-bottom:1px solid #272727;padding:12px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
+.yt-brand{display:inline-block;padding:4px 12px;background:linear-gradient(135deg,#ff1a1a,#cc0000);color:#ffffff;border-radius:8px;font-size:16px;font-weight:bold;box-shadow:0 2px 6px rgba(255,0,0,0.3);}
 .yt-search{display:flex;gap:8px;flex:1;max-width:620px;margin:0 auto;}
 .yt-search input[type=text]{flex:1;min-width:180px;padding:8px 14px;background:#121212;color:#f1f1f1;border:1px solid #303030;border-radius:20px;font-size:14px;}
 .yt-search input[type=submit]{padding:8px 16px;background:#272727;color:#f1f1f1;border:1px solid #303030;border-radius:20px;font-size:14px;font-weight:bold;}
-.yt-cats{padding:10px 20px;display:flex;gap:10px;flex-wrap:wrap;border-bottom:1px solid #272727;}
+.yt-cats{padding:10px 20px;display:flex;gap:10px;flex-wrap:wrap;border-bottom:1px solid #272727;background:#0f0f0f;}
 .yt-cats a{display:inline-block;padding:6px 14px;background:#272727;color:#f1f1f1;border-radius:8px;font-size:14px;}
 .yt-main{max-width:1480px;margin:0 auto;padding:20px;}
 .yt-heading{margin:0 0 16px 0;font-size:20px;color:#ffffff;}
 .yt-grid{display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 20px;}
 .yt-card{background:#181818;border-radius:12px;padding:10px;box-shadow:0 2px 8px rgba(0,0,0,0.5);}
-.yt-thumb{display:block;width:100%;border-radius:12px;background:#000000;margin-bottom:10px;}
+.yt-thumb{display:block;width:100%;object-fit:cover;border-radius:12px;background:#000000;margin-bottom:10px;}
 .yt-title{margin:0 0 6px 0;font-size:15px;line-height:1.35;}.yt-title a{color:#ffffff;}
 .yt-meta{margin:0;font-size:13px;color:#aaaaaa;}
 .yt-dur{display:inline-block;margin-left:6px;padding:1px 6px;background:#000000;color:#ffffff;border-radius:4px;font-size:12px;}
-.yt-watch-hero{background:#181818;border-radius:12px;padding:18px;margin-bottom:24px;box-shadow:0 2px 8px rgba(0,0,0,0.5);}
+.yt-watch-hero{background:#181818;border-radius:12px;padding:18px;margin-bottom:24px;box-shadow:0 4px 14px rgba(0,0,0,0.55);}
 .yt-watch-hero h1{margin:14px 0 8px 0;font-size:22px;color:#ffffff;}
-.yt-player{display:block;width:100%;max-width:960px;background:#000000;border-radius:12px;}
-.yt-play{display:inline-block;margin:12px 0;padding:12px 22px;background:#ff0000;color:#ffffff;border-radius:24px;font-size:16px;font-weight:bold;}
+.yt-player{display:block;width:100%;max-width:854px;height:480px;background:#000000;border-radius:12px;object-fit:cover;}
+.yt-play{display:inline-block;margin:12px 0;padding:12px 22px;background:linear-gradient(135deg,#ff1a1a,#cc0000);color:#ffffff;border:none;border-radius:24px;font-size:16px;font-weight:bold;box-shadow:0 4px 12px rgba(255,0,0,0.35);}
 .yt-desc{margin:12px 0 0 0;padding:12px;background:#272727;border-radius:12px;color:#f1f1f1;font-size:14px;white-space:pre-wrap;}`
 
 func wrapPage(title, query, body string) string {
