@@ -53,10 +53,11 @@ Scripts run in a goja VM with a 50ms timeout — keep them fast.
 Add `"filters": ["filters.txt"]` to `manifest.json`. Network rules (`||host^`, `@@` exceptions, `$third-party`, `$script`, `$image`, `$domain=`) and cosmetic rules (`##`, `#@#`) are supported.
 Drop any standard uBlock Origin / EasyList `.txt` list into `mods/ublock-origin/` or `~/.config/cobalt/mods/ublock-origin/` and list it in `filters`.
 
-## Deep-Access Mod Architecture
+## Frame + Core Modules Architecture
 
-Cobalt mods are not sandboxed browser extensions: they have deep access to the browser engine itself. Built-in core features such as **Data Poisoning** are mounted directly as unified deep-access mods, so toggling the mod toggles the core feature.
+Cobalt is a lean **Frame**. Every engine subsystem (Firefox Identity, HTML/CSS/Layout Engine, Data Poisoning) and every optional or user mod (`ublock-origin`, `cobalt-reader`, anything in `~/.config/cobalt/mods`) plugs into the exact same deep-access Mod API. Mods are not sandboxed extensions: they have deep access to the engine itself.
 
+- **Core modules** set `"core": true` in `manifest.json` (or use `mod.RegisterCoreModule` for native mods). They are locked ON and cannot be disabled, but stay extensible through their `mod.js`. `data-poisoning` is a core module.
 - Deep permissions: `engine.net`, `engine.transport`, `engine.dom`, `engine.css`, `engine.layout`, `engine.displaylist`, `engine.ui`, `engine.background` (short names like `network`, `css`, `dom`, `poison`, `ui` still work).
 - `onRequest(req)` also supports `req.respond(statusCode, contentType, body)` to return a full synthetic response.
 - Native Go mods (`mod.NativeMod`) additionally support `OnToggle`, `OnDisplayList`, and `OnUIPage` (custom `cobalt://` pages).

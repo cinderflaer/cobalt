@@ -5,7 +5,8 @@
   "author": "Cobalt",
   "description": "Poisons tracking params, beacons and tracker cookies with synthetic decoys.",
   "enabled_by_default": true,
-  "permissions": ["engine.net", "engine.transport", "engine.background", "network", "poison"],
+  "permissions": ["engine.net", "engine.transport", "engine.background", "network", "poison", "core"],
+  "core": true,
   "matches": ["*://*/*"],
   "script": "mod.js"
 }
