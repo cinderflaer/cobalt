@@ -128,13 +128,143 @@ func (e layoutError) Error() string { return string(e) }
 const errNilDoc = layoutError("layout: nil document")
 
 func faviconURL(doc *dom.Document, base string) string {
+	bestURL := ""
+	bestScore := -1
+	for i := range doc.Nodes {
+		n := &doc.Nodes[i]
+		if n.Removed || n.Type != dom.ElementNode || n.Tag != dom.TagLink {
+			continue
+		}
+		relScore := faviconRelScore(doc.Attr(n.ID, "rel"))
+		if relScore == 0 {
+			continue
+		}
+		href := strings.TrimSpace(doc.Attr(n.ID, "href"))
+		if href == "" {
+			continue
+		}
+		resolved := ResolveURL(base, href)
+		if resolved == "" || !isSafeSubresourceURL(resolved) {
+			continue
+		}
+		score := relScore + faviconFormatScore(doc.Attr(n.ID, "type"), resolved) + faviconSizeScore(doc.Attr(n.ID, "sizes"))
+		if score > bestScore {
+			bestScore = score
+			bestURL = resolved
+		}
+	}
+	if bestURL != "" {
+		return bestURL
+	}
 	if doc.FaviconURL != "" {
-		return ResolveURL(base, doc.FaviconURL)
+		if resolved := ResolveURL(base, doc.FaviconURL); resolved != "" && isSafeSubresourceURL(resolved) {
+			return resolved
+		}
 	}
 	if strings.HasPrefix(base, "http://") || strings.HasPrefix(base, "https://") {
 		return ResolveURL(base, "/favicon.ico")
 	}
 	return ""
+}
+
+func faviconRelScore(rel string) int {
+	hasIcon := false
+	hasApple := false
+	for _, tok := range strings.Fields(strings.ToLower(rel)) {
+		switch tok {
+		case "icon":
+			hasIcon = true
+		case "apple-touch-icon", "apple-touch-icon-precomposed":
+			hasApple = true
+		case "mask-icon":
+			return 0
+		}
+	}
+	if hasIcon {
+		return 20
+	}
+	if hasApple {
+		return 10
+	}
+	return 0
+}
+
+func faviconFormatScore(mimeType, resolvedURL string) int {
+	mt := strings.ToLower(strings.TrimSpace(mimeType))
+	if semi := strings.IndexByte(mt, ';'); semi >= 0 {
+		mt = strings.TrimSpace(mt[:semi])
+	}
+	path := strings.ToLower(resolvedURL)
+	if u, err := url.Parse(resolvedURL); err == nil {
+		path = strings.ToLower(u.Path)
+	}
+	if mt == "image/svg+xml" || strings.HasSuffix(path, ".svg") {
+		return 0
+	}
+	switch mt {
+	case "image/png":
+		return 106
+	case "image/x-icon", "image/vnd.microsoft.icon":
+		return 104
+	case "image/webp", "image/jpeg", "image/jpg", "image/gif":
+		return 102
+	}
+	switch {
+	case strings.HasSuffix(path, ".png"):
+		return 106
+	case strings.HasSuffix(path, ".ico"):
+		return 104
+	case strings.HasSuffix(path, ".webp"), strings.HasSuffix(path, ".jpg"), strings.HasSuffix(path, ".jpeg"), strings.HasSuffix(path, ".gif"):
+		return 102
+	}
+	return 60
+}
+
+func faviconSizeScore(sizes string) int {
+	best := 0
+	for _, tok := range strings.Fields(strings.ToLower(sizes)) {
+		x := strings.IndexByte(tok, 'x')
+		if x <= 0 || x >= len(tok)-1 {
+			continue
+		}
+		w := parseSmallUint(tok[:x])
+		h := parseSmallUint(tok[x+1:])
+		if w <= 0 || h <= 0 {
+			continue
+		}
+		dim := w
+		if h < dim {
+			dim = h
+		}
+		s := 2
+		switch {
+		case dim >= 32 && dim <= 128:
+			s = 15
+		case dim >= 16 && dim < 32:
+			s = 10
+		case dim > 128 && dim <= 512:
+			s = 6
+		}
+		if s > best {
+			best = s
+		}
+	}
+	return best
+}
+
+func parseSmallUint(s string) int {
+	if len(s) == 0 || len(s) > 4 {
+		return 0
+	}
+	v := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			return 0
+		}
+		v = v*10 + int(ch-'0')
+	}
+	return v
 }
 
 func imageURLs(doc *dom.Document, base string) []string {

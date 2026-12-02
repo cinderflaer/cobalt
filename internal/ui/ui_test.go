@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -231,8 +233,8 @@ func TestInitialState(t *testing.T) {
 	if s.ShouldShowFooter() {
 		t.Error("footer must be hidden by default")
 	}
-	if len(DefaultQuickTiles()) != 6 || len(s.QuickTiles) != 6 {
-		t.Error("want 6 quick tiles")
+	if len(s.QuickTiles) != 0 {
+		t.Fatalf("want 0 pre-pinned quick tiles by default, got %d", len(s.QuickTiles))
 	}
 	if NewBrowserState(nil).CurrentTab().Page.URL != "cobalt://home" {
 		t.Error("nil cfg should default to home")
@@ -1001,22 +1003,22 @@ func TestVisualSpecAudit(t *testing.T) {
 	}
 
 	sb := readSrc(t, "sidebar.go")
-	ts := strings.Index(sb, "for i := 0; i < 6 && i < len(state.QuickTiles); i++ {")
+	ts := strings.Index(sb, "func (s *SidebarWidget) tileGrid(")
 	if ts < 0 {
-		t.Fatal("tile loop not found")
+		t.Fatal("tileGrid not found")
 	}
 	te := strings.Index(sb[ts:], "func (s *SidebarWidget) tabs(")
 	if te < 0 {
-		t.Fatal("tile loop end not found")
+		t.Fatal("tileGrid end not found")
 	}
 	tiles := sb[ts : ts+te]
-	for _, banned := range []string{"label(", "material.Label", "pgLabel", ".Name"} {
+	for _, banned := range []string{"label(", "material.Label", "pgLabel", ".Title"} {
 		if strings.Contains(tiles, banned) {
 			t.Errorf("quick tiles must be icon-only; found %q", banned)
 		}
 	}
-	if !strings.Contains(tiles, "DrawIcon(") {
-		t.Error("tiles should draw icons")
+	if !strings.Contains(tiles, "DrawFavicon(") || !strings.Contains(tiles, "DrawIcon(") {
+		t.Error("tiles should draw real favicons with vector fallback")
 	}
 }
 
@@ -1030,4 +1032,420 @@ func TestFooterGatedBySidebar(t *testing.T) {
 		t.Error("default footer must be hidden")
 	}
 	_ = http.MethodGet
+}
+
+// ---------------------------------------------------------------------------
+// 11. User Pins & Persistence
+// ---------------------------------------------------------------------------
+
+func TestPinUnpinAndPersistence(t *testing.T) {
+	tmpDir := t.TempDir()
+	pinsFile := filepath.Join(tmpDir, "pins.json")
+
+	s := NewBrowserState(config.Default())
+	s.PinsPath = pinsFile
+	if len(s.QuickTiles) != 0 {
+		t.Fatalf("expected 0 initial pins, got %d", len(s.QuickTiles))
+	}
+
+	// Internal / unsafe URLs must never be pinnable.
+	for _, bad := range []string{"cobalt://home", "cobalt://mods", "file:///etc/passwd", "javascript:alert(1)", ""} {
+		if s.PinSite(bad, "Bad", "") {
+			t.Fatalf("non-web URL %q must not be pinned", bad)
+		}
+	}
+	if len(s.QuickTiles) != 0 {
+		t.Fatalf("expected 0 pins after invalid attempts, got %d", len(s.QuickTiles))
+	}
+
+	// Pin a web site and verify trailing-slash normalization.
+	if !s.PinSite("https://github.com/", "GitHub", "https://github.githubassets.com/favicons/favicon.png") {
+		t.Fatal("expected PinSite to succeed")
+	}
+	if !s.IsPinned("https://github.com") || !s.IsPinned("https://GITHUB.COM/") {
+		t.Fatal("IsPinned should match canonicalized URL")
+	}
+	// Duplicate pin returns false and updates metadata.
+	if s.PinSite("https://github.com", "GitHub Home", "https://github.com/favicon.ico") {
+		t.Fatal("duplicate pin should return false")
+	}
+	if len(s.QuickTiles) != 1 || s.QuickTiles[0].Title != "GitHub Home" || s.QuickTiles[0].FaviconURL != "https://github.com/favicon.ico" {
+		t.Fatalf("unexpected tile after update: %+v", s.QuickTiles)
+	}
+
+	// Pin a web tab via TogglePinTab.
+	tab := s.NewTab("https://news.ycombinator.com/")
+	tab.Page.Title = "Hacker News"
+	tab.Page.FaviconURL = "https://news.ycombinator.com/favicon.ico"
+	if !s.TogglePinTab(len(s.Tabs) - 1) {
+		t.Fatal("expected TogglePinTab to pin HN")
+	}
+	if len(s.QuickTiles) != 2 {
+		t.Fatalf("expected 2 pins, got %d", len(s.QuickTiles))
+	}
+
+	// Verify JSON persisted to isolated temp path and reloads into a fresh state.
+	s2 := NewBrowserState(config.Default())
+	if err := s2.LoadPins(pinsFile); err != nil {
+		t.Fatalf("LoadPins error: %v", err)
+	}
+	if len(s2.QuickTiles) != 2 || s2.QuickTiles[0].URL != "https://github.com/" || s2.QuickTiles[1].URL != "https://news.ycombinator.com/" {
+		t.Fatalf("reloaded pins mismatch: %+v", s2.QuickTiles)
+	}
+
+	// Unpin via TogglePinTab and UnpinAt.
+	if s.TogglePinTab(len(s.Tabs) - 1) {
+		t.Fatal("second TogglePinTab should unpin")
+	}
+	if len(s.QuickTiles) != 1 {
+		t.Fatalf("expected 1 pin left, got %d", len(s.QuickTiles))
+	}
+	if !s.UnpinAt(0) || len(s.QuickTiles) != 0 {
+		t.Fatalf("expected 0 pins after UnpinAt(0), got %d", len(s.QuickTiles))
+	}
+
+	// Missing pins file loads cleanly with empty QuickTiles.
+	s3 := NewBrowserState(config.Default())
+	if err := s3.LoadPins(filepath.Join(tmpDir, "does-not-exist.json")); err != nil {
+		t.Fatalf("missing pins file should not error: %v", err)
+	}
+	if len(s3.QuickTiles) != 0 {
+		t.Fatalf("expected empty pins on missing file, got %d", len(s3.QuickTiles))
+	}
+
+	// Tampered pins file with disallowed schemes must filter them out.
+	tampered := filepath.Join(tmpDir, "tampered.json")
+	if err := os.WriteFile(tampered, []byte(`[{"url":"cobalt://poison","title":"bad"},{"url":"file:///etc/passwd","title":"bad"},{"url":"https://go.dev/","title":"Go","favicon_url":"file:///x"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s3.LoadPins(tampered); err != nil {
+		t.Fatalf("LoadPins tampered: %v", err)
+	}
+	if len(s3.QuickTiles) != 1 || s3.QuickTiles[0].URL != "https://go.dev/" || s3.QuickTiles[0].FaviconURL != "https://go.dev/favicon.ico" {
+		t.Fatalf("tampered pins not sanitized: %+v", s3.QuickTiles)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 12. Pure-Go Bounded ICO Decoder & Favicon Pipeline
+// ---------------------------------------------------------------------------
+
+type icoTestEntry struct {
+	w, h    int
+	bpp     uint16
+	payload []byte
+}
+
+func buildTestICO(entries ...icoTestEntry) []byte {
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0)) // reserved
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1)) // type ICO
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(len(entries)))
+
+	offset := uint32(6 + len(entries)*16)
+	for _, e := range entries {
+		bw := uint8(e.w)
+		if e.w == 256 {
+			bw = 0
+		}
+		bh := uint8(e.h)
+		if e.h == 256 {
+			bh = 0
+		}
+		buf.Write([]byte{bw, bh, 0, 0})
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(1)) // planes
+		_ = binary.Write(&buf, binary.LittleEndian, e.bpp)
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(len(e.payload)))
+		_ = binary.Write(&buf, binary.LittleEndian, offset)
+		offset += uint32(len(e.payload))
+	}
+	for _, e := range entries {
+		buf.Write(e.payload)
+	}
+	return buf.Bytes()
+}
+
+func buildTestPNGSize(t *testing.T, w, h int, col color.NRGBA) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, col)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func buildTestDIB32(w, h int, topLeft, bottomRight color.NRGBA, zeroAlphaWithAND bool) []byte {
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))   // biSize
+	_ = binary.Write(&buf, binary.LittleEndian, int32(w))     // biWidth
+	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))   // biHeight (XOR + AND)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))    // biPlanes
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(32))   // biBitCount
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))    // biCompression = BI_RGB
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))    // biSizeImage
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))     // biXPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))     // biYPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))    // biClrUsed
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))    // biClrImportant
+
+	// Bottom-up XOR pixels (BGRA).
+	for row := 0; row < h; row++ {
+		y := h - 1 - row
+		for x := 0; x < w; x++ {
+			c := bottomRight
+			if x == 0 && y == 0 {
+				c = topLeft
+			}
+			a := c.A
+			if zeroAlphaWithAND {
+				a = 0
+			}
+			buf.Write([]byte{c.B, c.G, c.R, a})
+		}
+	}
+	// 1bpp AND mask (padded to 4 bytes per row). Mark bottom-right (x=w-1, y=h-1 -> row=0) transparent if zeroAlphaWithAND.
+	andStride := ((w + 31) / 32) * 4
+	andMask := make([]byte, andStride*h)
+	if zeroAlphaWithAND {
+		// row 0 corresponds to y = h - 1.
+		andMask[(w-1)/8] |= 1 << uint(7-((w-1)%8))
+	}
+	buf.Write(andMask)
+	return buf.Bytes()
+}
+
+func buildTestDIB24(w, h int, col color.NRGBA) []byte {
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(w))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(24))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+
+	xorStride := ((w*24 + 31) / 32) * 4
+	for row := 0; row < h; row++ {
+		line := make([]byte, xorStride)
+		for x := 0; x < w; x++ {
+			line[x*3] = col.B
+			line[x*3+1] = col.G
+			line[x*3+2] = col.R
+		}
+		buf.Write(line)
+	}
+	// Mark (x=0, y=0) => row = h-1 transparent in AND mask.
+	andStride := ((w + 31) / 32) * 4
+	andMask := make([]byte, andStride*h)
+	andMask[(h-1)*andStride] = 0x80
+	buf.Write(andMask)
+	return buf.Bytes()
+}
+
+func buildTestDIBPaletted(w, h int, bpp uint16) []byte {
+	var buf bytes.Buffer
+	palCount := 1 << bpp
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(w))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, bpp)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(palCount))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+
+	// Palette: index 0 = blue, index 1 = orange (BGRA order).
+	for i := 0; i < palCount; i++ {
+		if i == 1 {
+			buf.Write([]byte{0x00, 0x66, 0xFF, 0x00}) // RGB(255, 102, 0)
+		} else {
+			buf.Write([]byte{0xEE, 0x55, 0x11, 0x00}) // RGB(17, 85, 238)
+		}
+	}
+	xorStride := ((w*int(bpp) + 31) / 32) * 4
+	for row := 0; row < h; row++ {
+		line := make([]byte, xorStride)
+		for x := 0; x < w; x++ {
+			idx := 0
+			if x == 1 {
+				idx = 1
+			}
+			switch bpp {
+			case 8:
+				line[x] = byte(idx)
+			case 4:
+				if x%2 == 0 {
+					line[x/2] |= byte(idx << 4)
+				} else {
+					line[x/2] |= byte(idx)
+				}
+			case 1:
+				if idx != 0 {
+					line[x/8] |= 1 << uint(7-(x%8))
+				}
+			}
+		}
+		buf.Write(line)
+	}
+	andStride := ((w + 31) / 32) * 4
+	buf.Write(make([]byte, andStride*h))
+	return buf.Bytes()
+}
+
+func TestICODecoderPNGAndBMPAndSecurityBounds(t *testing.T) {
+	// 1. PNG-encoded ICO + multi-entry selection (must pick 32x32 over 16x16).
+	png16 := buildTestPNGSize(t, 16, 16, color.NRGBA{R: 10, G: 20, B: 30, A: 255})
+	png32 := buildTestPNGSize(t, 32, 32, color.NRGBA{R: 255, G: 102, B: 0, A: 255})
+	multiICO := buildTestICO(
+		icoTestEntry{w: 16, h: 16, bpp: 32, payload: png16},
+		icoTestEntry{w: 32, h: 32, bpp: 32, payload: png32},
+	)
+	img, err := decodeBounded(multiICO)
+	if err != nil {
+		t.Fatalf("multi PNG-in-ICO decode failed: %v", err)
+	}
+	if img.Bounds().Size() != image.Pt(32, 32) {
+		t.Fatalf("expected 32x32 entry selected, got %v", img.Bounds().Size())
+	}
+	gotR, gotG, gotB, gotA := img.At(0, 0).RGBA()
+	if gotR>>8 != 255 || gotG>>8 != 102 || gotB>>8 != 0 || gotA>>8 != 255 {
+		t.Fatalf("unexpected PNG-in-ICO pixel: (%d,%d,%d,%d)", gotR>>8, gotG>>8, gotB>>8, gotA>>8)
+	}
+
+	// 2. 32bpp BGRA BMP-in-ICO with real alpha + bottom-up row order verification.
+	tl := color.NRGBA{R: 250, G: 10, B: 20, A: 200}
+	br := color.NRGBA{R: 15, G: 220, B: 80, A: 255}
+	dib32ICO := buildTestICO(icoTestEntry{w: 4, h: 4, bpp: 32, payload: buildTestDIB32(4, 4, tl, br, false)})
+	img32, err := decodeBounded(dib32ICO)
+	if err != nil {
+		t.Fatalf("32bpp BMP-in-ICO decode failed: %v", err)
+	}
+	if img32.Bounds().Size() != image.Pt(4, 4) {
+		t.Fatalf("expected 4x4, got %v", img32.Bounds().Size())
+	}
+	nrgba32 := img32.(*image.NRGBA)
+	if nrgba32.NRGBAAt(0, 0) != tl || nrgba32.NRGBAAt(3, 3) != br {
+		t.Fatalf("32bpp pixel mismatch: tl=%v br=%v", nrgba32.NRGBAAt(0, 0), nrgba32.NRGBAAt(3, 3))
+	}
+
+	// 3. 32bpp BGRA with all-zero alpha falling back to 1bpp AND mask.
+	dib32AND := buildTestICO(icoTestEntry{w: 4, h: 4, bpp: 32, payload: buildTestDIB32(4, 4, tl, br, true)})
+	img32AND, err := decodeBounded(dib32AND)
+	if err != nil {
+		t.Fatalf("32bpp AND-mask ICO failed: %v", err)
+	}
+	nrgbaAND := img32AND.(*image.NRGBA)
+	if nrgbaAND.NRGBAAt(0, 0).A != 255 || nrgbaAND.NRGBAAt(3, 3).A != 0 {
+		t.Fatalf("32bpp AND mask alpha mismatch: tlA=%d brA=%d", nrgbaAND.NRGBAAt(0, 0).A, nrgbaAND.NRGBAAt(3, 3).A)
+	}
+
+	// 4. 24bpp BGR + 1bpp AND mask.
+	dib24ICO := buildTestICO(icoTestEntry{w: 4, h: 4, bpp: 24, payload: buildTestDIB24(4, 4, color.NRGBA{R: 40, G: 120, B: 210, A: 255})})
+	img24, err := decodeBounded(dib24ICO)
+	if err != nil {
+		t.Fatalf("24bpp ICO failed: %v", err)
+	}
+	nrgba24 := img24.(*image.NRGBA)
+	if nrgba24.NRGBAAt(0, 0).A != 0 || nrgba24.NRGBAAt(1, 1) != (color.NRGBA{R: 40, G: 120, B: 210, A: 255}) {
+		t.Fatalf("24bpp mismatch: (0,0)=%v (1,1)=%v", nrgba24.NRGBAAt(0, 0), nrgba24.NRGBAAt(1, 1))
+	}
+
+	// 5. 8bpp, 4bpp, 1bpp paletted BMP-in-ICO.
+	for _, bpp := range []uint16{8, 4, 1} {
+		icoBytes := buildTestICO(icoTestEntry{w: 4, h: 4, bpp: bpp, payload: buildTestDIBPaletted(4, 4, bpp)})
+		pimg, err := decodeBounded(icoBytes)
+		if err != nil {
+			t.Fatalf("%dbpp paletted ICO failed: %v", bpp, err)
+		}
+		pn := pimg.(*image.NRGBA)
+		want0 := color.NRGBA{R: 0x11, G: 0x55, B: 0xEE, A: 0xFF}
+		want1 := color.NRGBA{R: 0xFF, G: 0x66, B: 0x00, A: 0xFF}
+		if pn.NRGBAAt(0, 0) != want0 || pn.NRGBAAt(1, 0) != want1 {
+			t.Fatalf("%dbpp palette pixel mismatch: (0,0)=%v (1,0)=%v", bpp, pn.NRGBAAt(0, 0), pn.NRGBAAt(1, 0))
+		}
+	}
+
+	// 6. Malformed & oversized ICO rejection.
+	excessCount := []byte{0, 0, 1, 0, 65, 0} // 65 > maxICOEntries (64)
+	if _, err := decodeBounded(excessCount); err == nil {
+		t.Fatal("ICO with >64 entries must be rejected")
+	}
+	zeroCount := []byte{0, 0, 1, 0, 0, 0}
+	if _, err := decodeBounded(zeroCount); err == nil {
+		t.Fatal("ICO with 0 entries must be rejected")
+	}
+	// Oversized DIB inside ICO (600x600 > 512x512).
+	var bigHdr bytes.Buffer
+	_ = binary.Write(&bigHdr, binary.LittleEndian, uint32(40))
+	_ = binary.Write(&bigHdr, binary.LittleEndian, int32(600))
+	_ = binary.Write(&bigHdr, binary.LittleEndian, int32(1200))
+	_ = binary.Write(&bigHdr, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&bigHdr, binary.LittleEndian, uint16(32))
+	bigHdr.Write(make([]byte, 24))
+	oversizedICO := buildTestICO(icoTestEntry{w: 32, h: 32, bpp: 32, payload: bigHdr.Bytes()})
+	if _, err := decodeBounded(oversizedICO); err == nil {
+		t.Fatal("oversized 600x600 ICO DIB must be rejected")
+	}
+	// Out-of-bounds offset in ICO directory.
+	oobICO := []byte{
+		0, 0, 1, 0, 1, 0,
+		16, 16, 0, 0, 1, 0, 32, 0,
+		0xFF, 0x00, 0x00, 0x00, // size 255
+		0xFF, 0xFF, 0x00, 0x00, // offset 65535 (past EOF)
+	}
+	if _, err := decodeBounded(oobICO); err == nil {
+		t.Fatal("out-of-bounds ICO offset must be rejected")
+	}
+	// Pixel-bomb PNG embedded inside ICO.
+	bombICO := buildTestICO(icoTestEntry{w: 32, h: 32, bpp: 32, payload: buildFakePNGHeader(65535, 65535)})
+	if _, err := decodeBounded(bombICO); err == nil {
+		t.Fatal("pixel-bomb PNG inside ICO must be rejected")
+	}
+}
+
+func TestFaviconFetchFallbackAndLayoutRender(t *testing.T) {
+	a, n, _, _ := newTestApp(t)
+	icoBytes := buildTestICO(icoTestEntry{w: 32, h: 32, bpp: 32, payload: buildTestDIB32(32, 32,
+		color.NRGBA{R: 255, G: 102, B: 0, A: 255}, color.NRGBA{R: 255, G: 102, B: 0, A: 255}, false)})
+
+	// Primary link is SVG (unsupported raster) -> must automatically fall back to /favicon.ico once!
+	n.pages["https://hn.test/y18.svg"] = &types.FetchResponse{StatusCode: 200, Body: []byte("<svg></svg>")}
+	n.pages["https://hn.test/favicon.ico"] = &types.FetchResponse{StatusCode: 200, Body: icoBytes}
+
+	cache := a.ImageCache()
+	if _, _, ok := cache.GetOrFetchFavicon(context.Background(), "https://hn.test/y18.svg", "https://hn.test/news"); ok {
+		t.Fatal("expected initial async miss")
+	}
+	waitFor(t, a, func() bool {
+		_, sz, ok := cache.GetOrFetchFavicon(context.Background(), "https://hn.test/y18.svg", "https://hn.test/news")
+		return ok && sz == image.Pt(32, 32)
+	})
+
+	// Non-web favicon scheme must never fetch over network.
+	beforeCalls := len(n.fetchedURLs())
+	cache.GetOrFetchFavicon(context.Background(), "file:///etc/passwd", "cobalt://home")
+	if len(n.fetchedURLs()) != beforeCalls {
+		t.Fatal("non-web favicon URL triggered network fetch")
+	}
+
+	// Render frames with both zero pins and with a pinned site + real decoded favicon.
+	frames(t, a, 2, 1280, 840, unitMetric)
+	tab := a.State().NewTab("https://hn.test/news")
+	tab.Page.Title = "Hacker News"
+	tab.Page.FaviconURL = "https://hn.test/y18.svg"
+	a.State().PinSite("https://hn.test/news", "Hacker News", "https://hn.test/y18.svg")
+	frames(t, a, 2, 1280, 840, unitMetric)
 }

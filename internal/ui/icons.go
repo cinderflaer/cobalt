@@ -3,7 +3,6 @@ package ui
 import (
 	"image"
 	"image/color"
-	"strings"
 
 	"gioui.org/f32"
 	"gioui.org/layout"
@@ -24,38 +23,16 @@ const (
 	IconStop
 	IconClose
 	IconPlus
+	IconPin
 	IconPoison
 	IconMods
 	IconSpeed
-	IconGitHub
-	IconHN
-	IconGoDocs
-	IconMDN
-	IconWiki
-	IconLobsters
 	IconHomeTab
 	IconGlobe
 )
 
-// TileIcon maps a quick-tile ID to its icon kind.
-func TileIcon(id string) IconKind {
-	switch id {
-	case "github":
-		return IconGitHub
-	case "hn":
-		return IconHN
-	case "godocs":
-		return IconGoDocs
-	case "mdn":
-		return IconMDN
-	case "wiki":
-		return IconWiki
-	default:
-		return IconLobsters
-	}
-}
-
-// TabIcon selects a clean monochrome icon for a tab based on its route or host.
+// TabIcon selects a clean monochrome fallback icon for a tab based on its route.
+// Web tabs render their real decoded website favicon whenever available and fall back to IconGlobe.
 func TabIcon(tab *Tab) IconKind {
 	if tab == nil {
 		return IconHomeTab
@@ -69,21 +46,6 @@ func TabIcon(tab *Tab) IconKind {
 		return IconMods
 	case RouteAbout:
 		return IconSpeed
-	}
-	u := strings.ToLower(tab.Page.URL)
-	switch {
-	case strings.Contains(u, "github.com"):
-		return IconGitHub
-	case strings.Contains(u, "ycombinator.com"):
-		return IconHN
-	case strings.Contains(u, "pkg.go.dev") || strings.Contains(u, "go.dev"):
-		return IconGoDocs
-	case strings.Contains(u, "mozilla.org"):
-		return IconMDN
-	case strings.Contains(u, "wikipedia.org"):
-		return IconWiki
-	case strings.Contains(u, "lobste.rs"):
-		return IconLobsters
 	default:
 		return IconGlobe
 	}
@@ -202,6 +164,19 @@ func DrawIcon(ops *op.Ops, kind IconKind, sizePx int, col color.NRGBA) {
 		ip.move(5.5, 12)
 		ip.line(18.5, 12)
 		ip.stroke(sw, col)
+	case IconPin:
+		// Clean tilted 45-degree pushpin glyph.
+		ip.move(13.8, 4.4)
+		ip.line(19.6, 10.2)
+		ip.move(15.2, 5.8)
+		ip.line(11.4, 9.6)
+		ip.move(18.2, 8.8)
+		ip.line(14.4, 12.6)
+		ip.move(8.2, 9.0)
+		ip.line(15.0, 15.8)
+		ip.move(11.4, 12.6)
+		ip.line(4.8, 19.2)
+		ip.stroke(1.6, col)
 	case IconHomeTab:
 		// Serene minimal Cobalt compass/orbital emblem.
 		ip.circle(12, 12, 8.2)
@@ -257,118 +232,41 @@ func DrawIcon(ops *op.Ops, kind IconKind, sizePx int, col color.NRGBA) {
 		ip.line(12.6, 10.6)
 		ip.p.Close()
 		ip.fill(col)
-	case IconGitHub:
-		// Clean recognizable Octocat head & shoulders silhouette (no hard-coded bg cutout).
-		ip.move(12, 3.4)
-		ip.p.CubeTo(ip.pt(7.2, 3.4), ip.pt(3.4, 7.2), ip.pt(3.4, 12.1))
-		ip.p.CubeTo(ip.pt(3.4, 15.9), ip.pt(5.9, 19.2), ip.pt(9.3, 20.3))
-		ip.line(9.3, 18.0)
-		ip.p.CubeTo(ip.pt(7.0, 18.5), ip.pt(6.5, 17.0), ip.pt(6.5, 17.0))
-		ip.p.CubeTo(ip.pt(6.1, 16.0), ip.pt(5.5, 15.7), ip.pt(5.5, 15.7))
-		ip.p.CubeTo(ip.pt(4.8, 15.2), ip.pt(5.6, 15.2), ip.pt(5.6, 15.2))
-		ip.p.CubeTo(ip.pt(6.4, 15.3), ip.pt(6.9, 16.1), ip.pt(6.9, 16.1))
-		ip.p.CubeTo(ip.pt(7.6, 17.3), ip.pt(8.8, 17.0), ip.pt(9.3, 16.7))
-		ip.p.CubeTo(ip.pt(9.4, 16.1), ip.pt(9.7, 15.7), ip.pt(10.0, 15.5))
-		ip.p.CubeTo(ip.pt(8.0, 15.3), ip.pt(6.0, 14.5), ip.pt(6.0, 11.2))
-		ip.p.CubeTo(ip.pt(6.0, 10.2), ip.pt(6.4, 9.4), ip.pt(7.0, 8.8))
-		ip.p.CubeTo(ip.pt(6.9, 8.5), ip.pt(6.6, 7.5), ip.pt(7.1, 6.2))
-		ip.p.CubeTo(ip.pt(7.1, 6.2), ip.pt(7.9, 5.9), ip.pt(9.7, 7.1))
-		ip.p.CubeTo(ip.pt(10.4, 6.9), ip.pt(11.2, 6.8), ip.pt(12.0, 6.8))
-		ip.p.CubeTo(ip.pt(12.8, 6.8), ip.pt(13.6, 6.9), ip.pt(14.3, 7.1))
-		ip.p.CubeTo(ip.pt(16.1, 5.9), ip.pt(16.9, 6.2), ip.pt(16.9, 6.2))
-		ip.p.CubeTo(ip.pt(17.4, 7.5), ip.pt(17.1, 8.5), ip.pt(17.0, 8.8))
-		ip.p.CubeTo(ip.pt(17.6, 9.4), ip.pt(18.0, 10.2), ip.pt(18.0, 11.2))
-		ip.p.CubeTo(ip.pt(18.0, 14.5), ip.pt(16.0, 15.3), ip.pt(14.0, 15.5))
-		ip.p.CubeTo(ip.pt(14.4, 15.8), ip.pt(14.7, 16.4), ip.pt(14.7, 17.3))
-		ip.line(14.7, 20.3)
-		ip.p.CubeTo(ip.pt(18.1, 19.2), ip.pt(20.6, 15.9), ip.pt(20.6, 12.1))
-		ip.p.CubeTo(ip.pt(20.6, 7.2), ip.pt(16.8, 3.4), ip.pt(12, 3.4))
-		ip.p.Close()
-		ip.fill(col)
-	case IconHN:
-		// Crisp outlined rounded square with Y inside (clean monochrome/frosted look).
-		ip.rrect(4, 4, 16, 16, 3.0)
-		ip.stroke(1.5, col)
-		ip.move(8.5, 7.8)
-		ip.line(12, 12.5)
-		ip.line(15.5, 7.8)
-		ip.move(12, 12.5)
-		ip.line(12, 16.8)
-		ip.stroke(1.75, col)
-	case IconGoDocs:
-		// Stylized "GO" monogram with clean speed dashes on the left (Go brand style).
-		ip.move(1.6, 10.2)
-		ip.line(4.8, 10.2)
-		ip.move(2.4, 13.4)
-		ip.line(4.8, 13.4)
-		ip.stroke(1.35, WithAlpha(col, 0xB8))
-		// "G"
-		ip.move(12.8, 9.4)
-		ip.p.CubeTo(ip.pt(12.0, 7.9), ip.pt(9.6, 7.6), ip.pt(8.0, 8.8))
-		ip.p.CubeTo(ip.pt(6.4, 10.1), ip.pt(6.4, 13.9), ip.pt(8.0, 15.2))
-		ip.p.CubeTo(ip.pt(9.6, 16.4), ip.pt(12.4, 16.0), ip.pt(13.0, 14.0))
-		ip.line(13.0, 12.3)
-		ip.line(10.3, 12.3)
-		ip.stroke(1.75, col)
-		// "O"
-		ip.oval(18.6, 12.0, 3.1, 3.8)
-		ip.stroke(1.75, col)
-	case IconMDN:
-		// Clean stylized MDN geometric "M" + slash web-docs mark.
-		ip.move(3.5, 16.8)
-		ip.line(3.5, 7.2)
-		ip.line(8.2, 13.0)
-		ip.line(12.9, 7.2)
-		ip.line(12.9, 16.8)
-		ip.stroke(1.85, col)
-		ip.move(16.2, 17.2)
-		ip.line(19.8, 6.8)
-		ip.stroke(1.85, col)
-	case IconWiki:
-		// Crisp minimal Wikipedia globe emblem.
-		ip.circle(12, 12, 8.2)
-		ip.stroke(1.45, col)
-		ip.move(4.0, 12)
-		ip.line(20.0, 12)
-		ip.move(5.6, 8.2)
-		ip.quad(12, 9.5, 18.4, 8.2)
-		ip.move(5.6, 15.8)
-		ip.quad(12, 14.5, 18.4, 15.8)
-		ip.move(12, 3.8)
-		ip.quad(7.6, 12, 12, 20.2)
-		ip.move(12, 3.8)
-		ip.quad(16.4, 12, 12, 20.2)
-		ip.stroke(1.15, col)
-	case IconLobsters:
-		// Clean minimalist geometric lobster/crab silhouette (echoing reference bottom-right tile).
-		ip.oval(12, 13.2, 3.6, 4.2)
-		ip.fill(col)
-		// Tail fan.
-		ip.move(9.8, 17.0)
-		ip.line(12, 20.4)
-		ip.line(14.2, 17.0)
-		ip.p.Close()
-		ip.fill(col)
-		// Left & right raised pincer claws.
-		ip.move(9.0, 11.2)
-		ip.quad(5.4, 9.6, 6.0, 6.0)
-		ip.quad(7.4, 7.8, 8.4, 5.2)
-		ip.move(15.0, 11.2)
-		ip.quad(18.6, 9.6, 18.0, 6.0)
-		ip.quad(16.6, 7.8, 15.6, 5.2)
-		ip.stroke(1.7, col)
-		// Subtle legs.
-		ip.move(8.4, 13.2)
-		ip.line(5.2, 13.8)
-		ip.move(8.8, 15.2)
-		ip.line(5.8, 16.6)
-		ip.move(15.6, 13.2)
-		ip.line(18.8, 13.8)
-		ip.move(15.2, 15.2)
-		ip.line(18.2, 16.6)
-		ip.stroke(1.3, col)
 	}
 	ip.p.End() // discard any trailing empty path
+}
+
+// DrawFavicon renders a decoded website favicon scaled crisply into a sizePx square
+// clipped with subtle rounded corners.
+func DrawFavicon(ops *op.Ops, imgOp paint.ImageOp, imgSize image.Point, sizePx, radiusPx int) {
+	if sizePx <= 0 || imgSize.X <= 0 || imgSize.Y <= 0 {
+		return
+	}
+	rect := image.Rect(0, 0, sizePx, sizePx)
+	var stack clip.Stack
+	if radiusPx > 0 {
+		stack = clip.UniformRRect(rect, radiusPx).Push(ops)
+	} else {
+		stack = clip.Rect(rect).Push(ops)
+	}
+	defer stack.Pop()
+
+	sx := float32(sizePx) / float32(imgSize.X)
+	sy := float32(sizePx) / float32(imgSize.Y)
+	scale := sx
+	if sy < scale {
+		scale = sy
+	}
+	dw := float32(imgSize.X) * scale
+	dh := float32(imgSize.Y) * scale
+	ox := (float32(sizePx) - dw) * 0.5
+	oy := (float32(sizePx) - dh) * 0.5
+
+	aff := f32.Affine2D{}.Scale(f32.Pt(0, 0), f32.Pt(scale, scale)).Offset(f32.Pt(ox, oy))
+	defer op.Affine(aff).Push(ops).Pop()
+	imgOp.Filter = paint.FilterLinear
+	imgOp.Add(ops)
+	paint.PaintOp{}.Add(ops)
 }
 
 // LayoutIcon draws an icon with the given dp size, returning square dimensions.

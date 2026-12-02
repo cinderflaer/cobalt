@@ -2,9 +2,12 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"image/color"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -165,24 +168,21 @@ const (
 	DrawerMods
 )
 
-// QuickTile defines one icon-only quick-access bookmark tile in the sidebar 3x2 grid.
+const maxPinnedSites = 12
+
+// QuickTile defines one user-pinned site in the sidebar's compact icon-only tile grid.
 type QuickTile struct {
-	ID     string
-	Name   string
-	URL    string
-	Accent color.NRGBA
+	URL        string `json:"url"`
+	Title      string `json:"title"`
+	FaviconURL string `json:"favicon_url,omitempty"`
 }
 
-// DefaultQuickTiles returns the 6 curated quick-access sites (icon-only, no text labels).
-func DefaultQuickTiles() []QuickTile {
-	return []QuickTile{
-		{ID: "github", Name: "GitHub", URL: "https://github.com", Accent: color.NRGBA{R: 0xE6, G: 0xEE, B: 0xF7, A: 0xFF}},
-		{ID: "hn", Name: "Hacker News", URL: "https://news.ycombinator.com", Accent: color.NRGBA{R: 0xDE, G: 0xE7, B: 0xF2, A: 0xFF}},
-		{ID: "godocs", Name: "Go Docs", URL: "https://pkg.go.dev", Accent: color.NRGBA{R: 0xDC, G: 0xE7, B: 0xF5, A: 0xFF}},
-		{ID: "mdn", Name: "MDN", URL: "https://developer.mozilla.org", Accent: color.NRGBA{R: 0xDC, G: 0xE7, B: 0xF5, A: 0xFF}},
-		{ID: "wiki", Name: "Wikipedia", URL: "https://en.wikipedia.org", Accent: color.NRGBA{R: 0xD8, G: 0xE4, B: 0xF2, A: 0xFF}},
-		{ID: "lobsters", Name: "Lobsters", URL: "https://lobste.rs", Accent: color.NRGBA{R: 0xE4, G: 0xEC, B: 0xF5, A: 0xFF}},
+// DefaultPinsPath returns ~/.config/cobalt/pins.json (or a relative fallback).
+func DefaultPinsPath() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "cobalt", "pins.json")
 	}
+	return filepath.Join(".config", "cobalt", "pins.json")
 }
 
 // Tab holds a single browser tab's navigation history, page state, and active load tracking.
@@ -320,6 +320,7 @@ type BrowserState struct {
 	FooterHover         bool
 	ActiveDrawer        DrawerKind
 	QuickTiles          []QuickTile
+	PinsPath            string
 	FocusOmniboxPending bool
 	OmniboxNeedsSync    bool
 
@@ -328,6 +329,7 @@ type BrowserState struct {
 }
 
 // NewBrowserState creates a fresh browser state with one initial tab open to cfg.UI.HomeURL.
+// QuickTiles (pinned sites) always starts empty by default — nothing is pre-pinned.
 func NewBrowserState(cfg *config.Config) *BrowserState {
 	home := config.DefaultHomeURL
 	search := config.DefaultSearchURL
@@ -343,11 +345,232 @@ func NewBrowserState(cfg *config.Config) *BrowserState {
 		HomeURL:     home,
 		SearchURL:   search,
 		SidebarOpen: true,
-		QuickTiles:  DefaultQuickTiles(),
+		QuickTiles:  nil,
 		NextTabID:   1,
 	}
 	s.NewTab(home)
 	return s
+}
+
+func canonicalPinKey(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return strings.TrimSpace(rawURL)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment = ""
+	if u.Path == "/" {
+		u.Path = ""
+	}
+	return u.String()
+}
+
+func (s *BrowserState) persistPinsIfConfigured() {
+	if s.PinsPath != "" {
+		_ = s.SavePins(s.PinsPath)
+	}
+}
+
+// IsPinned reports whether rawURL is currently pinned in QuickTiles.
+func (s *BrowserState) IsPinned(rawURL string) bool {
+	if !IsWebURL(rawURL) {
+		return false
+	}
+	key := canonicalPinKey(rawURL)
+	for _, tile := range s.QuickTiles {
+		if canonicalPinKey(tile.URL) == key {
+			return true
+		}
+	}
+	return false
+}
+
+// PinSite pins a web URL (http/https only) into QuickTiles.
+// Returns true if a new pin was added, false if invalid, already pinned, or at capacity.
+func (s *BrowserState) PinSite(rawURL, title, faviconURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if !IsWebURL(rawURL) {
+		return false
+	}
+	key := canonicalPinKey(rawURL)
+	title = strings.TrimSpace(title)
+	faviconURL = strings.TrimSpace(faviconURL)
+	if !IsWebURL(faviconURL) {
+		faviconURL = OriginFaviconURL(rawURL)
+	}
+	for i := range s.QuickTiles {
+		if canonicalPinKey(s.QuickTiles[i].URL) == key {
+			if title != "" {
+				s.QuickTiles[i].Title = title
+			}
+			if faviconURL != "" {
+				s.QuickTiles[i].FaviconURL = faviconURL
+			}
+			s.persistPinsIfConfigured()
+			return false
+		}
+	}
+	if len(s.QuickTiles) >= maxPinnedSites {
+		return false
+	}
+	if title == "" {
+		if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+			title = u.Host
+		} else {
+			title = rawURL
+		}
+	}
+	s.QuickTiles = append(s.QuickTiles, QuickTile{
+		URL:        rawURL,
+		Title:      title,
+		FaviconURL: faviconURL,
+	})
+	s.persistPinsIfConfigured()
+	return true
+}
+
+// UnpinSite removes rawURL from QuickTiles if present.
+func (s *BrowserState) UnpinSite(rawURL string) bool {
+	key := canonicalPinKey(rawURL)
+	for i := range s.QuickTiles {
+		if canonicalPinKey(s.QuickTiles[i].URL) == key {
+			return s.UnpinAt(i)
+		}
+	}
+	return false
+}
+
+// UnpinAt removes the pinned site at index if valid.
+func (s *BrowserState) UnpinAt(index int) bool {
+	if index < 0 || index >= len(s.QuickTiles) {
+		return false
+	}
+	s.QuickTiles = append(s.QuickTiles[:index], s.QuickTiles[index+1:]...)
+	if len(s.QuickTiles) == 0 {
+		s.QuickTiles = nil
+	}
+	s.persistPinsIfConfigured()
+	return true
+}
+
+// TogglePinSite pins rawURL if not pinned, or unpins it if already pinned.
+// Returns true if the site is pinned after the toggle.
+func (s *BrowserState) TogglePinSite(rawURL, title, faviconURL string) bool {
+	if !IsWebURL(rawURL) {
+		return false
+	}
+	if s.IsPinned(rawURL) {
+		s.UnpinSite(rawURL)
+		return false
+	}
+	return s.PinSite(rawURL, title, faviconURL)
+}
+
+// TogglePinTab pins or unpins the web tab at index.
+func (s *BrowserState) TogglePinTab(index int) bool {
+	if index < 0 || index >= len(s.Tabs) {
+		return false
+	}
+	tab := s.Tabs[index]
+	if tab == nil || !IsWebURL(tab.Page.URL) {
+		return false
+	}
+	return s.TogglePinSite(tab.Page.URL, tab.DisplayTitle(), tab.Page.FaviconURL)
+}
+
+// UpdatePinnedMetadata refreshes a pinned site's title or favicon URL once a page finishes loading.
+func (s *BrowserState) UpdatePinnedMetadata(rawURL, title, faviconURL string) {
+	if !IsWebURL(rawURL) {
+		return
+	}
+	key := canonicalPinKey(rawURL)
+	title = strings.TrimSpace(title)
+	faviconURL = strings.TrimSpace(faviconURL)
+	for i := range s.QuickTiles {
+		if canonicalPinKey(s.QuickTiles[i].URL) != key {
+			continue
+		}
+		changed := false
+		if title != "" && s.QuickTiles[i].Title != title {
+			s.QuickTiles[i].Title = title
+			changed = true
+		}
+		if IsWebURL(faviconURL) && s.QuickTiles[i].FaviconURL != faviconURL {
+			s.QuickTiles[i].FaviconURL = faviconURL
+			changed = true
+		}
+		if changed {
+			s.persistPinsIfConfigured()
+		}
+		return
+	}
+}
+
+// LoadPins reads user-pinned sites from path (a missing file leaves QuickTiles empty with nil error).
+func (s *BrowserState) LoadPins(path string) error {
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.QuickTiles = nil
+			return nil
+		}
+		return err
+	}
+	var loaded []QuickTile
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return err
+	}
+	cleaned := make([]QuickTile, 0, len(loaded))
+	seen := make(map[string]struct{}, len(loaded))
+	for _, tile := range loaded {
+		tile.URL = strings.TrimSpace(tile.URL)
+		if !IsWebURL(tile.URL) {
+			continue
+		}
+		key := canonicalPinKey(tile.URL)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		tile.Title = strings.TrimSpace(tile.Title)
+		tile.FaviconURL = strings.TrimSpace(tile.FaviconURL)
+		if !IsWebURL(tile.FaviconURL) {
+			tile.FaviconURL = OriginFaviconURL(tile.URL)
+		}
+		cleaned = append(cleaned, tile)
+		if len(cleaned) >= maxPinnedSites {
+			break
+		}
+	}
+	if len(cleaned) == 0 {
+		s.QuickTiles = nil
+	} else {
+		s.QuickTiles = cleaned
+	}
+	return nil
+}
+
+// SavePins writes user-pinned sites as indented JSON to path.
+func (s *BrowserState) SavePins(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tiles := s.QuickTiles
+	if tiles == nil {
+		tiles = []QuickTile{}
+	}
+	data, err := json.MarshalIndent(tiles, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
 }
 
 // CurrentTab returns the active tab, creating one if none exists.
@@ -446,10 +669,14 @@ func (s *BrowserState) NavigateTab(tab *Tab, rawInput string, pushHistory bool) 
 	target := NormalizeInput(rawInput, s.SearchURL)
 	route := ParseInternalRoute(target)
 
+	prevOrigin := OriginFaviconURL(tab.Page.URL)
 	tab.CancelActiveLoad()
 	tab.LoadSeq++
 	tab.HoverURL = ""
 	tab.Page.URL = target
+	if route != RouteWeb || prevOrigin != OriginFaviconURL(target) {
+		tab.Page.FaviconURL = ""
+	}
 	tab.Page.Error = ""
 	tab.Page.ScrollX = 0
 	tab.Page.ScrollY = 0

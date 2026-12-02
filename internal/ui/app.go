@@ -92,13 +92,13 @@ func NewApp(cfg *config.Config, netClient types.NetClient, engine types.Engine, 
 		mods:       mods,
 		theme:      NewUITheme(),
 		state:      NewBrowserState(cfg),
-		sidebar:    NewSidebarWidget(),
 		pages:      NewPagesWidget(),
 		drawers:    NewDrawerWidget(),
 		events:     make(chan uiEvent, 64),
 		stopTicker: make(chan struct{}),
 	}
 	a.imgCache = NewImageCache(netClient, a.invalidate)
+	a.sidebar = NewSidebarWidget(a.imgCache)
 	a.viewport = NewViewportWidget(a.imgCache)
 	a.lastViewportWidthDp = float32(cfg.UI.WindowWidth - SidebarWidthDp - ViewportInsetDp*2)
 	if a.lastViewportWidthDp < 320 {
@@ -113,8 +113,35 @@ func (a *BrowserApp) State() *BrowserState {
 	return a.state
 }
 
+// ImageCache exposes the application's bounded image & favicon cache.
+func (a *BrowserApp) ImageCache() *ImageCache {
+	return a.imgCache
+}
+
+// SetPinsPath configures the JSON file used to persist user-pinned sites and loads any existing pins.
+func (a *BrowserApp) SetPinsPath(path string) error {
+	a.state.PinsPath = path
+	if err := a.state.LoadPins(path); err != nil {
+		return err
+	}
+	for _, tile := range a.state.QuickTiles {
+		a.prefetchFavicon(tile.FaviconURL, tile.URL)
+	}
+	return nil
+}
+
+func (a *BrowserApp) prefetchFavicon(faviconURL, pageURL string) {
+	if a.imgCache == nil {
+		return
+	}
+	a.imgCache.GetOrFetchFavicon(context.Background(), faviconURL, pageURL)
+}
+
 // Run launches the native Gio window and blocks until the window is closed.
 func (a *BrowserApp) Run() error {
+	if a.state.PinsPath == "" {
+		_ = a.SetPinsPath(DefaultPinsPath())
+	}
 	go a.runPoisonRefreshLoop()
 
 	errCh := make(chan error, 1)
@@ -270,6 +297,10 @@ func (a *BrowserApp) applyEvent(ev uiEvent) {
 		if !ev.isRelayout {
 			a.state.LastTimings = ev.timings
 			a.state.LastLoadAt = time.Now()
+		}
+		if IsWebURL(tab.Page.URL) {
+			a.state.UpdatePinnedMetadata(tab.Page.URL, tab.DisplayTitle(), tab.Page.FaviconURL)
+			a.prefetchFavicon(tab.Page.FaviconURL, tab.Page.URL)
 		}
 	}
 
@@ -704,6 +735,18 @@ func (a *BrowserApp) LayoutFrame(gtx layout.Context) layout.Dimensions {
 		},
 		OnCloseTab: func(index int) {
 			if a.state.CloseTab(index) {
+				a.invalidate()
+			}
+		},
+		OnTogglePinTab: func(index int) {
+			if a.state.TogglePinTab(index) && index >= 0 && index < len(a.state.Tabs) {
+				t := a.state.Tabs[index]
+				a.prefetchFavicon(t.Page.FaviconURL, t.Page.URL)
+			}
+			a.invalidate()
+		},
+		OnUnpinTile: func(index int) {
+			if a.state.UnpinAt(index) {
 				a.invalidate()
 			}
 		},
