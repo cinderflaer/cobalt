@@ -270,17 +270,16 @@ func pgCountEnabled(mods []types.ModInfo) int {
 func (p *PagesWidget) Layout(gtx layout.Context, th *UITheme, route InternalRoute, identity types.FirefoxIdentity, poisonStats types.PoisonStats, mods []types.ModInfo, modDirs []string, timings types.PageTimings, cb PagesCallbacks) layout.Dimensions {
 	size := gtx.Constraints.Max
 	rect := image.Rectangle{Max: size}
-	FillGradientRRect(gtx.Ops, rect, 0, ColorViewportTop, ColorViewportBottom)
 
 	if route == RouteHome {
-		// Whisper-subtle ambient cobalt glow beneath the wordmark.
-		glow := image.Rect(size.X/4, size.Y/3, size.X*3/4, size.Y*2/3)
-		FillGradientRRect(gtx.Ops, glow, gtx.Dp(120), WithAlpha(ColorAccent, 0x00), WithAlpha(ColorAccent, 0x0C))
+		PaintFrostedAtmosphere(gtx.Ops, rect, false)
 		gtx.Constraints.Min = size
 		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return pgLabel(gtx, th, 44, "Cobalt", ColorTextPrimary)
+			return pgLabel(gtx, th, 52, "Cobalt", ColorWordmark)
 		})
 	}
+
+	PaintFrostedAtmosphere(gtx.Ops, rect, true)
 
 	var items []layout.Widget
 	switch route {
@@ -445,6 +444,9 @@ func (p *PagesWidget) modsItems(th *UITheme, mods []types.ModInfo, modDirs []str
 										return pgLabel(gtx, th, 16, mod.Name, ColorTextPrimary)
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										if meta == "" {
+											return layout.Dimensions{}
+										}
 										return pgLabel(gtx, th, 12, meta, ColorTextMuted)
 									}))
 							}),

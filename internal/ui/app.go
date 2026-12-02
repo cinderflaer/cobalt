@@ -681,8 +681,8 @@ func (a *BrowserApp) LayoutFrame(gtx layout.Context) layout.Dimensions {
 		a.state.OmniboxNeedsSync = false
 	}
 
-	// Paint outer frosted window backdrop.
-	FillRect(gtx.Ops, image.Rectangle{Max: gtx.Constraints.Max}, ColorWindowBg)
+	// Paint seamless outer frosted window backdrop.
+	FillGradientRRect(gtx.Ops, image.Rectangle{Max: gtx.Constraints.Max}, 0, ColorSidebarTop, ColorSidebarBottom)
 
 	poisonStats := a.currentPoisonStats()
 	modsList := a.currentMods()
@@ -773,8 +773,17 @@ func (a *BrowserApp) LayoutFrame(gtx layout.Context) layout.Dimensions {
 		}),
 		// Spacious Rounded Frosted Main Viewport.
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			inset := unit.Dp(ViewportInsetDp)
-			return layout.UniformInset(inset).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			leftInset := unit.Dp(ViewportInsetDp)
+			if a.state.SidebarOpen {
+				leftInset = unit.Dp(2)
+			}
+			vpInset := layout.Inset{
+				Top:    unit.Dp(ViewportInsetDp),
+				Bottom: unit.Dp(ViewportInsetDp),
+				Right:  unit.Dp(ViewportInsetDp),
+				Left:   leftInset,
+			}
+			return vpInset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				size := gtx.Constraints.Max
 				if size.X <= 0 || size.Y <= 0 {
 					return layout.Dimensions{Size: size}
@@ -813,8 +822,8 @@ func (a *BrowserApp) LayoutFrame(gtx layout.Context) layout.Dimensions {
 
 				rrStack.Pop()
 
-				// Subtle 1px hairline border framing the rounded viewport.
-				StrokeRRect(gtx.Ops, frameRect, radius, 1, ColorDivider)
+				// Crisp 1px frosted border framing the rounded viewport.
+				StrokeRRect(gtx.Ops, frameRect, radius, 1, ColorViewportBorder)
 
 				return layout.Dimensions{Size: size}
 			})

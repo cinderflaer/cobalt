@@ -58,11 +58,10 @@ func NewSidebarWidget() *SidebarWidget {
 	return s
 }
 
-// SyncOmnibox replaces the omnibox text with rawURL (hiding internal cobalt:// home URLs is up to caller).
+// SyncOmnibox replaces the omnibox text with rawURL and resets scroll to the start so the URL prefix is visible.
 func (s *SidebarWidget) SyncOmnibox(rawURL string) {
 	s.omnibox.SetText(rawURL)
-	n := s.omnibox.Len()
-	s.omnibox.SetCaret(n, n)
+	s.omnibox.SetCaret(0, 0)
 }
 
 func fire(f func()) {
@@ -82,12 +81,12 @@ func label(gtx layout.Context, th *UITheme, sz float32, col color.NRGBA, txt str
 	return l.Layout(gtx)
 }
 
-// iconButton renders a square hoverable icon button.
+// iconButton renders a compact hoverable icon button.
 func iconButton(gtx layout.Context, c *widget.Clickable, kind IconKind, sizeDp int, col color.NRGBA) layout.Dimensions {
 	return c.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		side := dp(gtx, 30)
+		side := dp(gtx, 26)
 		if c.Hovered() {
-			FillRRect(gtx.Ops, image.Rect(0, 0, side, side), dp(gtx, 7), ColorHoverTint)
+			FillRRect(gtx.Ops, image.Rect(0, 0, side, side), dp(gtx, 6), ColorHoverTint)
 		}
 		icp := dp(gtx, sizeDp)
 		off := (side - icp) / 2
@@ -102,16 +101,16 @@ func (s *SidebarWidget) LayoutCollapsedToggle(gtx layout.Context, th *UITheme, c
 	if s.collapsed.Clicked(gtx) {
 		fire(cb.OnToggleSidebar)
 	}
-	side := dp(gtx, 34)
+	side := dp(gtx, 32)
 	return s.collapsed.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		bg := ColorTileBg
 		if s.collapsed.Hovered() {
 			bg = ColorHoverTint
 		}
 		r := image.Rect(0, 0, side, side)
-		FillRRect(gtx.Ops, r, dp(gtx, 9), bg)
-		StrokeRRect(gtx.Ops, r, dp(gtx, 9), 1, ColorDivider)
-		icp := dp(gtx, 18)
+		FillRRect(gtx.Ops, r, dp(gtx, 8), bg)
+		StrokeRRect(gtx.Ops, r, dp(gtx, 8), 1, ColorBorderSoft)
+		icp := dp(gtx, 16)
 		defer op.Offset(image.Pt((side-icp)/2, (side-icp)/2)).Push(gtx.Ops).Pop()
 		DrawIcon(gtx.Ops, IconSidebar, icp, ColorTextSecondary)
 		return layout.Dimensions{Size: image.Pt(side, side)}
@@ -125,8 +124,8 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 	gtx.Constraints.Min = image.Pt(w, h)
 	gtx.Constraints.Max = image.Pt(w, h)
 
+	// Seamless frosted slate sidebar backdrop (no hard divider; rounded viewport border provides clean framing).
 	FillGradientRRect(gtx.Ops, image.Rect(0, 0, w, h), 0, ColorSidebarTop, ColorSidebarBottom)
-	FillRect(gtx.Ops, image.Rect(w-1, 0, w, h), ColorDivider)
 
 	tab := state.CurrentTab()
 
@@ -167,8 +166,8 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 		}
 	}
 
-	// Footer hover zone events.
-	footerH := dp(gtx, 124)
+	// Footer hover zone events (strictly hidden unless pointer enters the bottom reveal zone or a drawer is open).
+	footerH := dp(gtx, 120)
 	for {
 		ev, ok := gtx.Event(pointer.Filter{Target: &s.footerTag, Kinds: pointer.Enter | pointer.Leave | pointer.Move})
 		if !ok {
@@ -190,7 +189,7 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 		area.Pop()
 	}
 
-	inset := layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: unit.Dp(10), Bottom: unit.Dp(8)}
+	inset := layout.Inset{Left: unit.Dp(12), Right: unit.Dp(10), Top: unit.Dp(10), Bottom: unit.Dp(10)}
 
 	showFooter := state.ShouldShowFooter()
 	sp := func(v int) layout.Spacer { return layout.Spacer{Height: unit.Dp(v)} }
@@ -200,7 +199,7 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return s.topRow(gtx, th, tab) }),
 			layout.Rigid(sp(10).Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return s.omniboxView(gtx, th, state, tab, cb) }),
-			layout.Rigid(sp(12).Layout),
+			layout.Rigid(sp(10).Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return s.tileGrid(gtx, state) }),
 			layout.Rigid(sp(12).Layout),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return s.tabs(gtx, th, state) }),
@@ -218,8 +217,8 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 }
 
 func (s *SidebarWidget) topRow(gtx layout.Context, th *UITheme, tab *Tab) layout.Dimensions {
-	dis := ColorTextMuted
-	nrm := ColorTextSecondary
+	dis := WithAlpha(ColorTextSecondary, 0x58)
+	nrm := WithAlpha(ColorTextPrimary, 0xCC)
 	bc, fc := dis, dis
 	if tab.CanGoBack() {
 		bc = nrm
@@ -232,13 +231,15 @@ func (s *SidebarWidget) topRow(gtx layout.Context, th *UITheme, tab *Tab) layout
 		rk = IconStop
 	}
 	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return iconButton(gtx, &s.toggle, IconSidebar, 18, nrm) }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return iconButton(gtx, &s.toggle, IconSidebar, 16, nrm) }),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
 		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return iconButton(gtx, &s.back, IconBack, 17, bc) }),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return iconButton(gtx, &s.fwd, IconForward, 17, fc) }),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return iconButton(gtx, &s.reload, rk, 17, nrm) }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return iconButton(gtx, &s.back, IconBack, 15, bc) }),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return iconButton(gtx, &s.fwd, IconForward, 15, fc) }),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return iconButton(gtx, &s.reload, rk, 15, nrm) }),
 	)
 }
 
@@ -267,19 +268,22 @@ func (s *SidebarWidget) omniboxView(gtx layout.Context, th *UITheme, state *Brow
 	width := gtx.Constraints.Max.X
 	rad := dp(gtx, 8)
 	r := image.Rect(0, 0, width, height)
-	FillRRect(gtx.Ops, r, rad, ColorSurfaceDeep)
-	border := ColorDivider
+	FillRRect(gtx.Ops, r, rad, ColorOmniboxBg)
+	border := ColorOmniboxBorder
+	strokeW := float32(1)
 	if gtx.Focused(&s.omnibox) {
-		border = ColorAccent
+		border = ColorAccentBright
+		strokeW = 1.25
 	}
-	StrokeRRect(gtx.Ops, r, rad, 1, border)
+	StrokeRRect(gtx.Ops, r, rad, strokeW, border)
 	if tab.Page.Loading {
 		pw := int(float32(width-2*rad) * clamp01(tab.LoadProgress, 0.15))
-		FillRect(gtx.Ops, image.Rect(rad, height-dp(gtx, 2), rad+pw, height-1), ColorAccent)
+		FillRect(gtx.Ops, image.Rect(rad, height-dp(gtx, 2), rad+pw, height-1), ColorAccentBright)
 	}
 	gtx.Constraints = layout.Exact(image.Pt(width, height))
 	return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min = image.Pt(gtx.Constraints.Max.X, 0)
 			e := material.Editor(th.Material, &s.omnibox, "Search or enter address")
 			e.TextSize = unit.Sp(12.5)
 			e.Color = ColorTextPrimary
@@ -301,66 +305,75 @@ func clamp01(v, def float32) float32 {
 }
 
 func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState) layout.Dimensions {
-	tw, tl := dp(gtx, TileWidthDp), dp(gtx, TileHeightDp)
 	total := gtx.Constraints.Max.X
-	gap := (total - 3*tw) / 2
-	if gap < 0 {
-		gap = 0
+	gap := dp(gtx, 7)
+	tw := (total - 2*gap) / 3
+	if tw < dp(gtx, 40) {
+		tw = dp(gtx, TileWidthDp)
 	}
+	tl := dp(gtx, TileHeightDp)
+	rad := dp(gtx, 7)
 	for i := 0; i < 6 && i < len(state.QuickTiles); i++ {
 		row, colI := i/3, i%3
 		x := colI * (tw + gap)
-		y := row * (tl + dp(gtx, 6))
+		// Align the right edge of the last column flush with the omnibox & tab pills.
+		tileW := tw
+		if colI == 2 && total-x > 0 {
+			tileW = total - x
+		}
+		y := row * (tl + gap)
 		st := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
 		tile := state.QuickTiles[i]
 		g := gtx
-		g.Constraints = layout.Exact(image.Pt(tw, tl))
+		g.Constraints = layout.Exact(image.Pt(tileW, tl))
 		s.tiles[i].Layout(g, func(gtx layout.Context) layout.Dimensions {
-			r := image.Rect(0, 0, tw, tl)
+			r := image.Rect(0, 0, tileW, tl)
 			bg := ColorTileBg
 			if s.tiles[i].Hovered() {
 				bg = ColorHoverTint
 			}
-			FillRRect(gtx.Ops, r, dp(gtx, 9), bg)
-			StrokeRRect(gtx.Ops, r, dp(gtx, 9), 1, ColorBorderSoft)
-			icp := dp(gtx, 18)
-			o := op.Offset(image.Pt((tw-icp)/2, (tl-icp)/2)).Push(gtx.Ops)
+			FillRRect(gtx.Ops, r, rad, bg)
+			StrokeRRect(gtx.Ops, r, rad, 1, ColorBorderSoft)
+			icp := dp(gtx, 19)
+			o := op.Offset(image.Pt((tileW-icp)/2, (tl-icp)/2)).Push(gtx.Ops)
 			DrawIcon(gtx.Ops, TileIcon(tile.ID), icp, tile.Accent)
 			o.Pop()
 			return layout.Dimensions{Size: r.Size()}
 		})
 		st.Pop()
 	}
-	return layout.Dimensions{Size: image.Pt(total, 2*tl+dp(gtx, 6))}
+	return layout.Dimensions{Size: image.Pt(total, 2*tl+gap)}
 }
 
 func (s *SidebarWidget) tabs(gtx layout.Context, th *UITheme, state *BrowserState) layout.Dimensions {
-	rowH := dp(gtx, 32)
+	rowH := dp(gtx, 33)
 	n := len(state.Tabs)
-	return material.List(th.Material, &s.tabList).Layout(gtx, n+1, func(gtx layout.Context, i int) layout.Dimensions {
+	return s.tabList.List.Layout(gtx, n+1, func(gtx layout.Context, i int) layout.Dimensions {
 		if i < n {
-			return layout.Inset{Bottom: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return s.tabRow(gtx, th, state, i, rowH)
 			})
 		}
-		return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			gtx.Constraints.Min.Y = rowH
+		return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			w := gtx.Constraints.Max.X
+			gtx.Constraints = layout.Exact(image.Pt(w, rowH))
 			return s.newTab.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				w := gtx.Constraints.Max.X
 				if s.newTab.Hovered() {
 					FillRRect(gtx.Ops, image.Rect(0, 0, w, rowH), dp(gtx, 8), ColorHoverTint)
 				}
 				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min.Y = rowH
-					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return LayoutIcon(gtx, IconPlus, 14, ColorTextSecondary)
-						}),
-						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return label(gtx, th, 12.5, ColorTextSecondary, "New Tab", font.Normal)
-						}),
-					)
+					return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						gtx.Constraints.Min = image.Point{}
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return LayoutIcon(gtx, IconPlus, 14, ColorTextSecondary)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(9)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return label(gtx, th, 12.5, ColorTextSecondary, "New Tab", font.Normal)
+							}),
+						)
+					})
 				})
 			})
 		})
@@ -374,49 +387,49 @@ func (s *SidebarWidget) tabRow(gtx layout.Context, th *UITheme, state *BrowserSt
 	r := image.Rect(0, 0, w, rowH)
 	if active {
 		FillRRect(gtx.Ops, r, dp(gtx, 8), ColorActivePill)
-		FillRRect(gtx.Ops, image.Rect(0, rowH/4, dp(gtx, 2), rowH-rowH/4), 1, ColorAccent)
+		StrokeRRect(gtx.Ops, r, dp(gtx, 8), 1, ColorBorderSoft)
 	} else if hov {
 		FillRRect(gtx.Ops, r, dp(gtx, 8), ColorHoverTint)
 	}
-	gtx.Constraints.Min = image.Pt(w, rowH)
-	gtx.Constraints.Max = image.Pt(w, rowH)
-	closeW := dp(gtx, 26)
-	showClose := active || hov
+	gtx.Constraints = layout.Exact(image.Pt(w, rowH))
+	closeW := dp(gtx, 24)
+	showClose := hov
+
 	// Title/click area.
+	contentW := w - closeW
+	if !showClose {
+		contentW = w - dp(gtx, 8)
+	}
+	if contentW < dp(gtx, 40) {
+		contentW = w
+	}
 	g := gtx
-	g.Constraints = layout.Exact(image.Pt(w-closeW, rowH))
+	g.Constraints = layout.Exact(image.Pt(contentW, rowH))
 	s.tabClicks[i].Layout(g, func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Left: 12}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					d := dp(gtx, 6)
-					c := ColorTextMuted
-					if active {
-						c = ColorAccentBright
-					}
-					y := (rowH - d) / 2
-					st := op.Offset(image.Pt(0, y)).Push(gtx.Ops)
-					defer st.Pop()
-					FillRRect(gtx.Ops, image.Rect(0, 0, d, d), d/2, c)
-					return layout.Dimensions{Size: image.Pt(d, rowH)}
-				}),
-				layout.Rigid(layout.Spacer{Width: 9}.Layout),
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min.Y = rowH
-					col := ColorTextSecondary
-					if active {
-						col = ColorTextPrimary
-					}
-					return layout.Inset{}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						dd := label(gtx, th, 12.5, col, state.Tabs[i].DisplayTitle(), font.Normal)
-						dd.Size.Y = rowH
-						return dd
-					})
-				}),
-			)
+		return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min = image.Point{}
+				iconCol := ColorTextSecondary
+				textCol := ColorTextSecondary
+				if active {
+					iconCol = WithAlpha(ColorTextPrimary, 0xDF)
+					textCol = ColorTextPrimary
+				}
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return LayoutIcon(gtx, TabIcon(state.Tabs[i]), 14, iconCol)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(9)}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						gtx.Constraints.Min = image.Point{}
+						return label(gtx, th, 12.5, textCol, state.Tabs[i].DisplayTitle(), font.Normal)
+					}),
+				)
+			})
 		})
 	})
-	// Close button.
+
+	// Close button (cleanly revealed on row hover).
 	cg := gtx
 	cg.Constraints = layout.Exact(image.Pt(closeW, rowH))
 	st := op.Offset(image.Pt(w-closeW, 0)).Push(gtx.Ops)
@@ -426,7 +439,7 @@ func (s *SidebarWidget) tabRow(gtx layout.Context, th *UITheme, state *BrowserSt
 			if s.tabCloses[i].Hovered() {
 				c = ColorTextPrimary
 			}
-			icp := dp(gtx, 12)
+			icp := dp(gtx, 11)
 			o := op.Offset(image.Pt((closeW-icp)/2, (rowH-icp)/2)).Push(gtx.Ops)
 			DrawIcon(gtx.Ops, IconClose, icp, c)
 			o.Pop()
@@ -456,9 +469,9 @@ func (s *SidebarWidget) footer(gtx layout.Context, th *UITheme, state *BrowserSt
 	rowH := dp(gtx, 30)
 	row := func(c *widget.Clickable, body func(gtx layout.Context) layout.Dimensions) layout.Widget {
 		return func(gtx layout.Context) layout.Dimensions {
-			gtx.Constraints.Min.Y = rowH
+			w := gtx.Constraints.Max.X
+			gtx.Constraints = layout.Exact(image.Pt(w, rowH))
 			return c.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				w := gtx.Constraints.Max.X
 				r := image.Rect(0, 0, w, rowH)
 				bg := ColorTileBg
 				if c.Hovered() {
@@ -466,16 +479,18 @@ func (s *SidebarWidget) footer(gtx layout.Context, th *UITheme, state *BrowserSt
 				}
 				FillRRect(gtx.Ops, r, dp(gtx, 8), bg)
 				StrokeRRect(gtx.Ops, r, dp(gtx, 8), 1, ColorBorderSoft)
-				return layout.Inset{Left: 10, Right: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min.Y = rowH
-					return layout.Flex{Alignment: layout.Middle}.Layout(gtx, layout.Rigid(body))
+				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						gtx.Constraints.Min = image.Pt(gtx.Constraints.Max.X, 0)
+						return body(gtx)
+					})
 				})
 			})
 		}
 	}
-	gap := layout.Spacer{Height: 6}
+	gap := layout.Spacer{Height: unit.Dp(6)}
 	return layout.Flex{Axis: layout.Vertical, Alignment: layout.Start}.Layout(gtx,
-		layout.Rigid(layout.Spacer{Height: 10}.Layout),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 		layout.Rigid(row(&s.poison, func(gtx layout.Context) layout.Dimensions {
 			return footerItem(gtx, th, IconPoison, "Poison", fmt.Sprint(ps.TotalEvents), ps.Enabled, true)
 		})),
@@ -489,8 +504,9 @@ func (s *SidebarWidget) footer(gtx layout.Context, th *UITheme, state *BrowserSt
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return LayoutIcon(gtx, IconSpeed, 13, ColorWarning)
 				}),
-				layout.Rigid(layout.Spacer{Width: 8}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min = image.Point{}
 					return label(gtx, th, 11.5, ColorTextSecondary, FormatSpeedPill(state.LastTimings), font.Normal)
 				}),
 			)
@@ -507,18 +523,22 @@ func footerItem(gtx layout.Context, th *UITheme, kind IconKind, name, count stri
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			d := LayoutIcon(gtx, kind, 14, col)
 			if dot && on {
-				r := dp(gtx, 3)
+				r := dp(gtx, 2)
 				c := image.Pt(d.Size.X-r, r)
 				FillRRect(gtx.Ops, image.Rect(c.X-r, c.Y-r, c.X+r, c.Y+r), r, ColorCyan)
 			}
 			return d
 		}),
-		layout.Rigid(layout.Spacer{Width: 8}.Layout),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min = image.Point{}
 			return label(gtx, th, 12, ColorTextPrimary, name, font.Medium)
 		}),
-		layout.Rigid(layout.Spacer{Width: 8}.Layout),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min = image.Point{}
 			return label(gtx, th, 11.5, col, count, font.Normal)
 		}),
 	)

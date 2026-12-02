@@ -176,12 +176,12 @@ type QuickTile struct {
 // DefaultQuickTiles returns the 6 curated quick-access sites (icon-only, no text labels).
 func DefaultQuickTiles() []QuickTile {
 	return []QuickTile{
-		{ID: "github", Name: "GitHub", URL: "https://github.com", Accent: color.NRGBA{R: 0xE2, G: 0xE8, B: 0xF0, A: 0xFF}},
-		{ID: "hn", Name: "Hacker News", URL: "https://news.ycombinator.com", Accent: color.NRGBA{R: 0xFB, G: 0x92, B: 0x3C, A: 0xFF}},
-		{ID: "godocs", Name: "Go Docs", URL: "https://pkg.go.dev", Accent: color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}},
-		{ID: "mdn", Name: "MDN", URL: "https://developer.mozilla.org", Accent: color.NRGBA{R: 0x60, G: 0xA5, B: 0xFA, A: 0xFF}},
-		{ID: "wiki", Name: "Wikipedia", URL: "https://en.wikipedia.org", Accent: color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}},
-		{ID: "lobsters", Name: "Lobsters", URL: "https://lobste.rs", Accent: color.NRGBA{R: 0xF8, G: 0x71, B: 0x71, A: 0xFF}},
+		{ID: "github", Name: "GitHub", URL: "https://github.com", Accent: color.NRGBA{R: 0xE6, G: 0xEE, B: 0xF7, A: 0xFF}},
+		{ID: "hn", Name: "Hacker News", URL: "https://news.ycombinator.com", Accent: color.NRGBA{R: 0xDE, G: 0xE7, B: 0xF2, A: 0xFF}},
+		{ID: "godocs", Name: "Go Docs", URL: "https://pkg.go.dev", Accent: color.NRGBA{R: 0xDC, G: 0xE7, B: 0xF5, A: 0xFF}},
+		{ID: "mdn", Name: "MDN", URL: "https://developer.mozilla.org", Accent: color.NRGBA{R: 0xDC, G: 0xE7, B: 0xF5, A: 0xFF}},
+		{ID: "wiki", Name: "Wikipedia", URL: "https://en.wikipedia.org", Accent: color.NRGBA{R: 0xD8, G: 0xE4, B: 0xF2, A: 0xFF}},
+		{ID: "lobsters", Name: "Lobsters", URL: "https://lobste.rs", Accent: color.NRGBA{R: 0xE4, G: 0xEC, B: 0xF5, A: 0xFF}},
 	}
 }
 

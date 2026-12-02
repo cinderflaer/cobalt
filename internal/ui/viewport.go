@@ -526,9 +526,13 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 
 func textWidthApprox(s string) float32 { return float32(len([]rune(s))) * 7.2 }
 
-func (v *ViewportWidget) drawLabel(gtx layout.Context, th *UITheme, s string, sizeDp float32, weight int, italic, mono bool, col color.NRGBA, align text.Alignment, r image.Rectangle) {
+func (v *ViewportWidget) drawLabel(gtx layout.Context, th *UITheme, s string, sizeDp float32, weight int, italic, mono bool, col color.NRGBA, align text.Alignment, r image.Rectangle) layout.Dimensions {
+	return v.drawLabelEx(gtx, th, s, sizeDp, weight, italic, mono, col, align, r, 0)
+}
+
+func (v *ViewportWidget) drawLabelEx(gtx layout.Context, th *UITheme, s string, sizeDp float32, weight int, italic, mono bool, col color.NRGBA, align text.Alignment, r image.Rectangle, maxLines int) layout.Dimensions {
 	if th == nil || s == "" || r.Dx() <= 0 {
-		return
+		return layout.Dimensions{}
 	}
 	fnt := font.Font{}
 	if weight >= 600 {
@@ -550,7 +554,7 @@ func (v *ViewportWidget) drawLabel(gtx layout.Context, th *UITheme, s string, si
 	if gtx.Metric.PxPerSp > 0 && gtx.Metric.PxPerDp > 0 {
 		spPx = sizeDp * gtx.Metric.PxPerDp / gtx.Metric.PxPerSp
 	}
-	widget.Label{Alignment: align}.Layout(g, th.Shaper, fnt, unit.Sp(spPx), s, cm)
+	return widget.Label{Alignment: align, MaxLines: maxLines}.Layout(g, th.Shaper, fnt, unit.Sp(spPx), s, cm)
 }
 
 func (v *ViewportWidget) drawText(gtx layout.Context, th *UITheme, cmd *types.DrawCmd, r image.Rectangle, scale float32) {
@@ -571,17 +575,34 @@ func (v *ViewportWidget) drawText(gtx layout.Context, th *UITheme, cmd *types.Dr
 		col = color.NRGBA{A: 255}
 	}
 	rr := r
-	if rr.Dx() < 4 {
+	maxLines := 0
+	if !strings.Contains(cmd.Text, "\n") {
+		// Layout engine already line-breaks text runs; avoid spurious double-wrapping when Gio font metrics are slightly wider.
+		maxLines = 1
+		if al == text.Start {
+			rr.Max.X = rr.Min.X + int(scale*4000)
+		} else if rr.Dx() < 4 {
+			rr.Max.X = rr.Min.X + int(scale*2000)
+		}
+	} else if rr.Dx() < 4 {
 		rr.Max.X = rr.Min.X + int(scale*2000)
 	}
-	v.drawLabel(gtx, th, cmd.Text, size, st.FontWeight, st.Italic, st.Monospace, col, al, rr)
+	dims := v.drawLabelEx(gtx, th, cmd.Text, size, st.FontWeight, st.Italic, st.Monospace, col, al, rr, maxLines)
+	lineW := r.Dx()
+	if dims.Size.X > 0 {
+		lineW = dims.Size.X
+	}
+	lineH := r.Dy()
+	if dims.Size.Y > 0 {
+		lineH = dims.Size.Y
+	}
 	if st.Underline {
-		y := r.Max.Y - int(scale*2)
-		FillRect(gtx.Ops, image.Rect(r.Min.X, y, r.Max.X, y+maxInt(1, int(scale))), col)
+		y := r.Min.Y + lineH - maxInt(1, int(scale))
+		FillRect(gtx.Ops, image.Rect(r.Min.X, y, r.Min.X+lineW, y+maxInt(1, int(scale))), col)
 	}
 	if st.Strikethrough {
-		y := (r.Min.Y + r.Max.Y) / 2
-		FillRect(gtx.Ops, image.Rect(r.Min.X, y, r.Max.X, y+maxInt(1, int(scale))), col)
+		y := r.Min.Y + lineH/2
+		FillRect(gtx.Ops, image.Rect(r.Min.X, y, r.Min.X+lineW, y+maxInt(1, int(scale))), col)
 	}
 }
 
