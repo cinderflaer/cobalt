@@ -1,0 +1,12 @@
+{
+  "id": "ad-bloat-stripper",
+  "name": "Ad & Bloat Stripper",
+  "version": "1.0.0",
+  "author": "Cobalt",
+  "description": "Blocks common ad/tracker requests and hides ads, cookie banners and promo overlays.",
+  "enabled_by_default": true,
+  "permissions": ["network", "css", "dom"],
+  "matches": ["*://*/*"],
+  "script": "mod.js",
+  "style": "mod.css"
+}

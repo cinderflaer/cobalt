@@ -1,0 +1,11 @@
+{
+  "id": "poison-boost",
+  "name": "Poison Boost",
+  "version": "1.0.0",
+  "author": "Cobalt",
+  "description": "Replaces tracking query parameters with synthetic decoys and adds noise headers.",
+  "enabled_by_default": true,
+  "permissions": ["network", "poison"],
+  "matches": ["*://*/*"],
+  "script": "mod.js"
+}

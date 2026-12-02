@@ -1,0 +1,11 @@
+html { background: #fafaf7; }
+body { max-width: 68ch; margin: 0 auto; padding: 2rem 1rem; font: 18px/1.7 Georgia, "Times New Roman", serif; color: #222; background: #fafaf7; }
+h1, h2, h3, h4 { font-family: system-ui, sans-serif; line-height: 1.25; margin: 1.6em 0 .6em; }
+h1 { font-size: 2em; } h2 { font-size: 1.5em; } h3 { font-size: 1.25em; }
+a { color: #0b5cad; text-decoration: underline; text-underline-offset: 2px; }
+img, video { max-width: 100%; height: auto; }
+code { font-family: ui-monospace, Menlo, monospace; font-size: .9em; background: #eeeee8; padding: .1em .3em; border-radius: 3px; }
+pre { background: #eeeee8; padding: 1em; overflow-x: auto; border-radius: 6px; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+blockquote { margin: 1.2em 0; padding: .2em 1em; border-left: 4px solid #b8b8ae; color: #555; font-style: italic; }
+nav, aside, footer, .sidebar, .comments, .share-buttons, .newsletter, .popup, .modal { display: none !important; }
