@@ -239,6 +239,9 @@ func (f *Frame) LoadPage(ctx context.Context, rawURL string, viewportWidth float
 			if reqHook.URL != "" {
 				targetURL = reqHook.URL
 			}
+			if reqHook.Headers != nil {
+				reqHeaders = reqHook.Headers
+			}
 			injectedCSS = append(injectedCSS, reqHook.InjectedCSS...)
 		}
 	}
@@ -348,6 +351,9 @@ func (f *Frame) LoadPage(ctx context.Context, rawURL string, viewportWidth float
 			}
 			if subHook.URL != "" {
 				resolved = subHook.URL
+			}
+			if subHook.Headers != nil {
+				subHeaders = subHook.Headers
 			}
 		}
 

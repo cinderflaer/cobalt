@@ -425,6 +425,9 @@ func (a *BrowserApp) startAsyncLoad(tab *Tab, targetURL, method string, body []b
 				if hookCtx.URL != "" {
 					targetURL = hookCtx.URL
 				}
+				if hookCtx.Headers != nil {
+					reqHeaders = hookCtx.Headers
+				}
 				injectedCSS = append(injectedCSS, hookCtx.InjectedCSS...)
 			}
 		}
@@ -498,24 +501,34 @@ func (a *BrowserApp) startAsyncLoad(tab *Tab, targetURL, method string, body []b
 			cssMu.Unlock()
 
 			// Run mod request hook for stylesheet subresource.
+			subHeaders := make(http.Header)
 			if a.mods != nil {
 				subHook := &types.ModHookContext{
 					URL:      resolved,
 					Method:   http.MethodGet,
-					Headers:  make(http.Header),
+					Headers:  subHeaders,
 					Metadata: map[string]string{"resource_type": "stylesheet", "page_url": finalURL},
 				}
-				if err := a.mods.RunRequestHooks(subHook); err == nil && subHook.Cancel {
-					cssMu.Lock()
-					trackersBlocked++
-					cssMu.Unlock()
-					return nil, nil
+				if err := a.mods.RunRequestHooks(subHook); err == nil {
+					if subHook.Cancel {
+						cssMu.Lock()
+						trackersBlocked++
+						cssMu.Unlock()
+						return nil, nil
+					}
+					if subHook.URL != "" {
+						resolved = subHook.URL
+					}
+					if subHook.Headers != nil {
+						subHeaders = subHook.Headers
+					}
 				}
 			}
 
 			subResp, subErr := a.netClient.Fetch(ctx, &types.FetchRequest{
 				URL:           resolved,
 				Method:        http.MethodGet,
+				Headers:       subHeaders,
 				Referer:       finalURL,
 				Accept:        "text/css,*/*;q=0.1",
 				IsSubresource: true,

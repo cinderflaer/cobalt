@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -282,4 +283,98 @@ func TestFrameUIAppWiring(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for UI tab to load %s (state: %+v)", srv.URL, browserApp.State().CurrentTab().Page)
+}
+
+func TestFrameJSOnRequestHeaderMutation(t *testing.T) {
+	modsDir := t.TempDir()
+	modPath := filepath.Join(modsDir, "header-mutator")
+	if err := os.MkdirAll(modPath, 0o755); err != nil {
+		t.Fatalf("mkdir mod dir: %v", err)
+	}
+	manifest := `{
+  "id": "header-mutator",
+  "name": "Header Mutator",
+  "version": "1.0.0",
+  "enabled_by_default": true,
+  "permissions": ["engine.net", "network"],
+  "matches": ["*"]
+}`
+	script := `cobalt.registerHook("onRequest", function(req) {
+  req.setHeader("X-Custom-JS-Mod", "propagated");
+});`
+	if err := os.WriteFile(filepath.Join(modPath, "manifest.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modPath, "mod.js"), []byte(script), 0o644); err != nil {
+		t.Fatalf("write mod.js: %v", err)
+	}
+
+	var docHeader atomic.Value
+	var cssHeader atomic.Value
+	var uiDocHeader atomic.Value
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mod.css":
+			cssHeader.Store(r.Header.Get("X-Custom-JS-Mod"))
+			w.Header().Set("Content-Type", "text/css")
+			_, _ = w.Write([]byte(`body { color: #222; }`))
+		case "/ui-check":
+			uiDocHeader.Store(r.Header.Get("X-Custom-JS-Mod"))
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>UI Header Check</title><link rel="stylesheet" href="/mod.css"></head><body><h1>OK</h1></body></html>`))
+		default:
+			docHeader.Store(r.Header.Get("X-Custom-JS-Mod"))
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Header Check</title><link rel="stylesheet" href="/mod.css"></head><body><h1>OK</h1></body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Mods.Dirs = []string{modsDir}
+	cfg.Net.EnableHTTPCache = false
+
+	f, err := NewFrame(
+		cfg,
+		WithDisableBackgroundDecoys(),
+		WithNetOptions(cnet.WithTransport(srv.Client().Transport)),
+		WithModOptions(mod.WithStatePath(filepath.Join(t.TempDir(), "state.json"))),
+	)
+	if err != nil {
+		t.Fatalf("NewFrame failed: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := f.LoadPage(ctx, srv.URL+"/doc", 1024); err != nil {
+		t.Fatalf("LoadPage failed: %v", err)
+	}
+	if got, _ := docHeader.Load().(string); got != "propagated" {
+		t.Fatalf("Frame.LoadPage document missing JS mod header: got %q, want %q", got, "propagated")
+	}
+	if got, _ := cssHeader.Load().(string); got != "propagated" {
+		t.Fatalf("Frame.LoadPage stylesheet missing JS mod header: got %q, want %q", got, "propagated")
+	}
+
+	// Verify UI async loader propagates JS mod headers too.
+	browserApp := f.NewUIApp()
+	defer browserApp.Close()
+	browserApp.Navigate(srv.URL + "/ui-check")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		browserApp.DrainEvents()
+		tab := browserApp.State().CurrentTab()
+		if !tab.Page.Loading && tab.Page.Title == "UI Header Check" {
+			if got, _ := uiDocHeader.Load().(string); got != "propagated" {
+				t.Fatalf("UI async loader missing JS mod header: got %q, want %q", got, "propagated")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for UI Header Check load")
 }
