@@ -27,6 +27,8 @@ pkgs.mkShell {
     git
     gh
     gcc
+    mpv
+    yt-dlp
   ];
 
   buildInputs = runtimeLibs ++ (with pkgs; [

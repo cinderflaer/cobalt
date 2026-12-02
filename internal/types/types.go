@@ -192,7 +192,15 @@ const (
 	DrawClipPush
 	DrawClipPop
 	DrawLine
+	DrawLinearGradient
+	DrawBoxShadow
 )
+
+// GradientStop defines a color stop along a linear gradient (Pos in [0, 1]).
+type GradientStop struct {
+	Color Color
+	Pos   float32
+}
 
 // DrawCmd is a single painting instruction in a DisplayList.
 type DrawCmd struct {
@@ -207,6 +215,27 @@ type DrawCmd struct {
 	ImageBytes  []byte
 	ImageAlt    string
 	ZIndex      int
+
+	// Linear gradient fields (used with DrawLinearGradient).
+	// GradientAngle uses CSS degrees: 0=to top, 90=to right, 180=to bottom, 270=to left.
+	GradientAngle float32
+	GradientStops []GradientStop
+
+	// Box shadow fields (used with DrawBoxShadow).
+	ShadowOffsetX float32
+	ShadowOffsetY float32
+	ShadowBlur    float32
+	ShadowSpread  float32
+	ShadowInset   bool
+
+	// Image sizing and tiling fields (used with DrawImage).
+	// ImageFit: "", "fill", "cover", "contain", "none".
+	// ImageRepeat: "", "no-repeat", "repeat", "repeat-x", "repeat-y".
+	// ImagePosX/ImagePosY: normalized 0..1 position (default 0 or 0.5).
+	ImageFit    string
+	ImageRepeat string
+	ImagePosX   float32
+	ImagePosY   float32
 }
 
 // HitKind identifies the interactive role of a HitRegion.
@@ -219,6 +248,7 @@ const (
 	HitSubmit   HitKind = "submit"
 	HitTextarea HitKind = "textarea"
 	HitCheckbox HitKind = "checkbox"
+	HitVideo    HitKind = "video"
 )
 
 // HitRegion maps a laid-out bounding box to an interactive page control.
@@ -235,6 +265,7 @@ type HitRegion struct {
 	FormMethod  string
 	Checked     bool
 	Label       string
+	MediaURL    string
 }
 
 // DisplayList contains the complete paint commands and interactive hit regions for a laid-out page.
@@ -252,6 +283,8 @@ type PageTimings struct {
 	TLSMs                  float64 `json:"tls_ms"`
 	TTFBMs                 float64 `json:"ttfb_ms"`
 	ParseUs                int64   `json:"parse_us"`
+	ScriptUs               int64   `json:"script_us"`
+	ScriptsExecuted        int     `json:"scripts_executed"`
 	StyleUs                int64   `json:"style_us"`
 	LayoutUs               int64   `json:"layout_us"`
 	PaintUs                int64   `json:"paint_us"`

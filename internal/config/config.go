@@ -28,6 +28,8 @@ type Config struct {
 	Net       NetConfig       `json:"net"`
 	Mods      ModsConfig      `json:"mods"`
 	UI        UIConfig        `json:"ui"`
+	JS        JSConfig        `json:"js"`
+	Media     MediaConfig     `json:"media"`
 }
 
 // FirefoxConfig controls the Firefox identity presented on the wire and to pages.
@@ -104,6 +106,20 @@ type UIConfig struct {
 	WindowHeight  int    `json:"window_height"`
 	ShowPerfHUD   bool   `json:"show_perf_hud"`
 	ShowPoisonHUD bool   `json:"show_poison_hud"`
+}
+
+// JSConfig controls webpage JavaScript DOM execution and resource budgets.
+type JSConfig struct {
+	Enabled            bool `json:"enabled"`
+	PageBudgetMs       int  `json:"page_budget_ms"`
+	ScriptTimeoutMs    int  `json:"script_timeout_ms"`
+	MaxExternalScripts int  `json:"max_external_scripts"`
+}
+
+// MediaConfig controls external native video/media playback (e.g., mpv + yt-dlp).
+type MediaConfig struct {
+	PlayerCommand        string `json:"player_command"`
+	EnableExternalPlayer bool   `json:"enable_external_player"`
 }
 
 // DefaultDecoyURLPools returns a curated set of diverse, public, read-only URLs
@@ -192,6 +208,16 @@ func Default() *Config {
 			WindowHeight:  840,
 			ShowPerfHUD:   true,
 			ShowPoisonHUD: true,
+		},
+		JS: JSConfig{
+			Enabled:            true,
+			PageBudgetMs:       150,
+			ScriptTimeoutMs:    50,
+			MaxExternalScripts: 16,
+		},
+		Media: MediaConfig{
+			PlayerCommand:        "mpv",
+			EnableExternalPlayer: true,
 		},
 	}
 }

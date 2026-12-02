@@ -53,6 +53,13 @@ func TestDefaultConfig(t *testing.T) {
 	if !strings.Contains(cfg.UI.SearchURL, "%s") {
 		t.Fatalf("expected SearchURL placeholder %%s, got %q", cfg.UI.SearchURL)
 	}
+
+	if !cfg.JS.Enabled || cfg.JS.PageBudgetMs != 150 || cfg.JS.ScriptTimeoutMs != 50 || cfg.JS.MaxExternalScripts != 16 {
+		t.Fatalf("unexpected JSConfig defaults: %+v", cfg.JS)
+	}
+	if cfg.Media.PlayerCommand != "mpv" || !cfg.Media.EnableExternalPlayer {
+		t.Fatalf("unexpected MediaConfig defaults: %+v", cfg.Media)
+	}
 }
 
 func TestSaveAndLoadConfig(t *testing.T) {
@@ -71,6 +78,8 @@ func TestSaveAndLoadConfig(t *testing.T) {
 	// Mutate, save, and reload.
 	loaded.UI.Theme = "light"
 	loaded.Poisoning.MaxDecoyConcurrency = 4
+	loaded.JS.PageBudgetMs = 250
+	loaded.Media.PlayerCommand = "vlc"
 	if err := loaded.Save(path); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
@@ -84,5 +93,11 @@ func TestSaveAndLoadConfig(t *testing.T) {
 	}
 	if reloaded.Poisoning.MaxDecoyConcurrency != 4 {
 		t.Fatalf("expected MaxDecoyConcurrency 4, got %d", reloaded.Poisoning.MaxDecoyConcurrency)
+	}
+	if reloaded.JS.PageBudgetMs != 250 {
+		t.Fatalf("expected JS.PageBudgetMs 250, got %d", reloaded.JS.PageBudgetMs)
+	}
+	if reloaded.Media.PlayerCommand != "vlc" {
+		t.Fatalf("expected Media.PlayerCommand 'vlc', got %q", reloaded.Media.PlayerCommand)
 	}
 }
