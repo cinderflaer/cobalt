@@ -33,6 +33,7 @@ type seg struct {
 	first, last bool
 	seq         int
 	link, label string
+	play        string
 }
 
 type openSpan struct {
@@ -43,6 +44,8 @@ type openSpan struct {
 	seq          int
 	ml, bl, pl   float32
 	link, label  string
+	play         string
+	rtail        float32 // right padding/border/margin that must still fit after content
 }
 
 type lineBuilder struct {
@@ -59,15 +62,49 @@ type lineBuilder struct {
 	pendX   float32 // extra width of spans whose start is still pending
 	barrier bool
 	seq     int
+
+	baseX, baseW float32 // full line box before float avoidance
+	openR        float32 // trailing extent of currently open inline spans
 }
 
 func (c *ctx) layoutInline(run []dom.NodeID, x, y, w float32, pcs *css.ComputedStyle) float32 {
-	b := lineBuilder{c: c, x0: x, y: y, avail: w, pcs: pcs, barrier: true}
+	b := lineBuilder{c: c, x0: x, y: y, avail: w, pcs: pcs, barrier: true, baseX: x, baseW: w}
+	b.band()
 	for _, id := range run {
 		b.walk(id)
 	}
 	b.endLine(false)
 	return b.y - y
+}
+
+// band narrows the current line to the space left of / right of active floats.
+func (b *lineBuilder) band() {
+	if !b.c.fl.any() {
+		return
+	}
+	lx, rx := b.c.fl.availBand(b.y, b.pcs.LineHeight, b.baseX, b.baseW)
+	b.x0, b.avail = lx, max(rx-lx, 0)
+}
+
+// dropBelow moves an empty line below floats until need fits (or none remain).
+func (b *lineBuilder) dropBelow(need float32) {
+	for i := 0; i < 4096 && b.avail < b.baseW && need > b.avail+0.01; i++ {
+		ny := b.c.fl.nextYAfter(b.y)
+		if ny <= b.y {
+			return
+		}
+		b.y = ny
+		b.band()
+	}
+}
+
+// wrapSafety is a right-edge margin applied inside clipping boxes so text does
+// not wrap flush against the clip edge, where glyph rounding can slice letters.
+func (b *lineBuilder) wrapSafety() float32 {
+	if b.avail <= 40 || (b.c.clipDepth == 0 && b.pcs.OverflowX == css.OverflowVisible) {
+		return 0
+	}
+	return min(max(float32(4), b.avail*0.015), b.avail*0.1)
 }
 
 func (b *lineBuilder) wraps(cs *css.ComputedStyle) bool {
@@ -92,6 +129,12 @@ func (b *lineBuilder) walk(id dom.NodeID) {
 		switch n.Tag {
 		case dom.TagBr:
 			b.endLine(true)
+			if cs.Clear != css.ClearNone && b.c.fl.any() {
+				if ny := b.c.fl.clearY(clearBits(cs.Clear), b.y); ny > b.y {
+					b.y = ny
+					b.band()
+				}
+			}
 			return
 		case dom.TagWbr:
 			return
@@ -115,16 +158,25 @@ func (b *lineBuilder) openInline(id dom.NodeID, n *dom.Node, cs *css.ComputedSty
 	if n.Tag == dom.TagA {
 		href = c.attr(id, "href")
 	}
-	if !(cs.HasBackground || hasBorder(cs) || g.pl != 0 || g.pr != 0 || g.pt != 0 || g.pb != 0 || g.ml != 0 || g.mr != 0 || href != "") {
+	play := c.playURL(id, n)
+	if play != "" {
+		href = ""
+	}
+	if !(cs.HasBackground || hasBorder(cs) || len(cs.BoxShadows) > 0 || g.pl != 0 || g.pr != 0 || g.pt != 0 || g.pb != 0 || g.ml != 0 || g.mr != 0 || href != "" || play != "") {
 		return false
 	}
 	b.seq++
-	sp := openSpan{id: id, first: true, pendingStart: true, seq: b.seq, ml: g.ml, bl: g.bl, pl: g.pl}
+	sp := openSpan{id: id, first: true, pendingStart: true, seq: b.seq, ml: g.ml, bl: g.bl, pl: g.pl, rtail: g.pr + g.br + g.mr}
 	if href != "" {
 		sp.link = ResolveURL(c.base, href)
 		sp.label = c.label(id)
 	}
+	if play != "" {
+		sp.play = play
+		sp.label = c.label(id)
+	}
 	b.open = append(b.open, sp)
+	b.openR += sp.rtail
 	b.pendX += g.ml + g.bl + g.pl
 	return true
 }
@@ -136,12 +188,13 @@ func (b *lineBuilder) closeInline(real bool, cs *css.ComputedStyle) {
 	c := b.c
 	sp := b.open[len(b.open)-1]
 	b.open = b.open[:len(b.open)-1]
+	b.openR -= sp.rtail
 	if sp.pendingStart {
 		b.pendX -= sp.ml + sp.bl + sp.pl
 		return
 	}
 	g := c.geomOf(cs, b.avail)
-	b.segs = append(b.segs, seg{id: sp.id, x0: sp.startX, x1: b.lineW + g.pr + g.br, first: sp.first, last: true, seq: sp.seq, link: sp.link, label: sp.label})
+	b.segs = append(b.segs, seg{id: sp.id, x0: sp.startX, x1: b.lineW + g.pr + g.br, first: sp.first, last: true, seq: sp.seq, link: sp.link, label: sp.label, play: sp.play})
 	b.lineW += g.pr + g.br + g.mr
 }
 
@@ -230,12 +283,17 @@ func (b *lineBuilder) text(id dom.NodeID, n *dom.Node) {
 }
 
 func (b *lineBuilder) word(owner, tid dom.NodeID, cs *css.ComputedStyle, data string, lo, hi int, w float32, canBreak bool) {
-	need := w + b.pendX
+	need := w + b.pendX + b.openR
 	if b.pend {
 		need += b.pendW
 	}
-	if canBreak && b.wraps(cs) && len(b.frags) > 0 && b.lineW+need > b.avail+0.01 {
-		b.endLine(false)
+	if canBreak && b.wraps(cs) {
+		if len(b.frags) > 0 && b.lineW+need > b.avail+0.01-b.wrapSafety() {
+			b.endLine(false)
+		}
+		if len(b.frags) == 0 {
+			b.dropBelow(w + b.pendX + b.openR)
+		}
 	}
 	hadSpace := b.pend && len(b.frags) > 0
 	if hadSpace {
@@ -297,6 +355,9 @@ func (b *lineBuilder) atomic(id dom.NodeID) {
 	if b.wraps(b.pcs) && len(b.frags) > 0 && b.lineW+need > b.avail+0.01 {
 		b.endLine(false)
 	}
+	if b.wraps(b.pcs) && len(b.frags) == 0 {
+		b.dropBelow(mw + b.pendX)
+	}
 	if b.pend && len(b.frags) > 0 {
 		b.lineW += b.pendW
 	}
@@ -331,7 +392,7 @@ func (b *lineBuilder) endLine(force bool) {
 			continue
 		}
 		if b.lineW > sp.startX {
-			b.segs = append(b.segs, seg{id: sp.id, x0: sp.startX, x1: b.lineW, first: sp.first, seq: sp.seq, link: sp.link, label: sp.label})
+			b.segs = append(b.segs, seg{id: sp.id, x0: sp.startX, x1: b.lineW, first: sp.first, seq: sp.seq, link: sp.link, label: sp.label, play: sp.play})
 		}
 		sp.startX = 0
 		sp.first = false
@@ -360,13 +421,25 @@ func (b *lineBuilder) endLine(force bool) {
 	var buf [5]types.DrawCmd
 	for _, s := range b.segs {
 		scs := &c.st.Styles[s.id]
-		if !scs.HasBackground && !hasBorder(scs) {
+		if !scs.HasBackground && !hasBorder(scs) && len(scs.BoxShadows) == 0 {
 			continue
 		}
 		g := c.geomOf(scs, b.avail)
 		r := types.Rect{X: b.x0 + off + s.x0, Y: baseline - ascentEm*scs.FontSize - g.pt - g.bt,
 			W: s.x1 - s.x0, H: contentEm*scs.FontSize + g.pt + g.pb + g.bt + g.bb}
 		c.cmds = append(c.cmds, c.visual(buf[:0], r, scs, s.first, s.last)...)
+	}
+	if b.pcs.TextOverflow == css.TextOverflowEllipsis && b.pcs.OverflowX != css.OverflowVisible &&
+		b.pcs.WhiteSpace == css.WhiteSpaceNowrap && b.lineW > b.avail {
+		for i := range b.frags {
+			f := &b.frags[i]
+			if f.atomic || f.x+f.w <= b.avail {
+				continue
+			}
+			fs, bold, italic, mono := f.cs.FontSize, f.cs.FontWeight >= 600, f.cs.FontItalic, f.cs.Monospace
+			f.text = truncateText(f.text, max(b.avail-f.x, 0), fs, bold, italic, mono)
+			f.w = measure(f.text, fs, bold, italic, mono)
+		}
 	}
 	for i := range b.frags {
 		f := &b.frags[i]
@@ -387,12 +460,16 @@ func (b *lineBuilder) endLine(force bool) {
 		}
 	}
 	for _, s := range b.segs {
-		if s.link == "" || s.x1 <= s.x0 || c.st.Styles[s.id].Visibility != css.VisibilityVisible {
+		if (s.link == "" && s.play == "") || s.x1 <= s.x0 || c.st.Styles[s.id].Visibility != css.VisibilityVisible {
 			continue
 		}
-		c.hits = append(c.hits, types.HitRegion{ID: "link-" + strconv.Itoa(int(s.id)), Kind: types.HitLink,
+		hr := types.HitRegion{ID: "link-" + strconv.Itoa(int(s.id)), Kind: types.HitLink,
 			Rect: types.Rect{X: b.x0 + off + s.x0, Y: b.y, W: s.x1 - s.x0, H: lineH},
-			Href: s.link, Label: s.label})
+			Href: s.link, Label: s.label}
+		if s.play != "" {
+			hr.ID, hr.Kind, hr.Href, hr.MediaURL = "play-"+strconv.Itoa(int(s.id)), types.HitVideo, "", s.play
+		}
+		c.hits = append(c.hits, hr)
 	}
 	c.lineN++
 	c.baseY = baseline
@@ -409,4 +486,5 @@ func (b *lineBuilder) resetLine() {
 	b.lineW = 0
 	b.pend = false
 	b.barrier = true
+	b.band()
 }

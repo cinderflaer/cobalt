@@ -22,6 +22,7 @@ var _ types.Engine = (*Engine)(nil)
 type Engine struct {
 	darkMode       bool
 	viewportHeight float32
+	imgs           imgCache
 }
 
 // Option configures an Engine.
@@ -94,6 +95,7 @@ func (e *Engine) layoutDoc(doc *dom.Document, baseURL string, cssFetcher types.C
 	// ---- layout ----
 	tl := time.Now()
 	c := newCtx(doc, tree, base, vw, e.viewportHeight)
+	c.eng = e
 	rootH := c.layoutRoot()
 	layoutUs := time.Since(tl).Microseconds()
 
@@ -109,7 +111,7 @@ func (e *Engine) layoutDoc(doc *dom.Document, baseURL string, cssFetcher types.C
 		DisplayList:     dl,
 		NodeCount:       doc.NodeCount(),
 		StylesheetCount: len(sheets),
-		ImageURLs:       imageURLs(doc, base),
+		ImageURLs:       imageURLs(doc, base, tree),
 	}
 	page.Timings = types.PageTimings{
 		StyleUs:             styleUs,
@@ -267,8 +269,22 @@ func parseSmallUint(s string) int {
 	return v
 }
 
-func imageURLs(doc *dom.Document, base string) []string {
+func imageURLs(doc *dom.Document, base string, tree *css.StyleTree) []string {
 	raw := html.ExtractImageURLs(doc)
+	for i := range doc.Nodes {
+		n := &doc.Nodes[i]
+		if n.Removed || n.Type != dom.ElementNode || i >= len(tree.Styles) {
+			continue
+		}
+		if bg := tree.Styles[i].BackgroundImage; bg != "" && !isDataURI(bg) {
+			raw = append(raw, bg)
+		}
+		if n.Tag == dom.TagVideo {
+			if p := strings.TrimSpace(doc.Attr(n.ID, "poster")); p != "" && !isDataURI(p) {
+				raw = append(raw, p)
+			}
+		}
+	}
 	if len(raw) == 0 {
 		return nil
 	}
@@ -276,7 +292,7 @@ func imageURLs(doc *dom.Document, base string) []string {
 	seen := make(map[string]struct{}, len(raw))
 	for _, r := range raw {
 		u := ResolveURL(base, strings.TrimSpace(r))
-		if u == "" || !isSafeSubresourceURL(u) {
+		if u == "" || isDataURI(u) || !isSafeSubresourceURL(u) {
 			continue
 		}
 		if _, ok := seen[u]; ok {

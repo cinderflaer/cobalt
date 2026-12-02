@@ -199,9 +199,64 @@ func (c *ctx) replacedDims(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, av
 			w = max(availW-extW, 0)
 		}
 	case dom.TagSvg:
-		aw, _ := numAttr(c, id, "width")
-		ah, _ := numAttr(c, id, "height")
-		setOuter(aw, ah)
+		aw, okW := numAttr(c, id, "width")
+		ah, okH := numAttr(c, id, "height")
+		vbw, vbh := svgViewBox(c.attr(id, "viewbox"))
+		haveVB := vbw > 0 && vbh > 0
+		if wSet {
+			aw, okW = w, true
+		}
+		if hSet {
+			ah, okH = h, true
+		}
+		ratio := float32(1)
+		switch {
+		case haveVB:
+			ratio = vbh / vbw
+		case okW && okH && aw > 0 && ah > 0:
+			ratio = ah / aw
+		}
+		switch {
+		case okW && okH:
+		case okW:
+			ah = aw * ratio
+		case okH:
+			aw = ah / ratio
+		case haveVB:
+			aw, ah = vbw, vbh
+			if availW > 0 && aw > availW-extW {
+				aw = max(availW-extW, 0)
+				ah = aw * ratio
+			}
+		default:
+			aw, ah = 32, 32
+		}
+		w, h = aw, ah
+	case dom.TagVideo:
+		aw, okW := numAttr(c, id, "width")
+		ah, okH := numAttr(c, id, "height")
+		if wSet {
+			aw, okW = w, true
+		}
+		if hSet {
+			ah, okH = h, true
+		}
+		okW, okH = okW && aw > 0, okH && ah > 0
+		const vr = float32(270) / 480
+		switch {
+		case okW && okH:
+		case okW:
+			ah = aw * vr
+		case okH:
+			aw = ah / vr
+		default:
+			aw, ah = 480, 270
+			if availW > 0 && aw > availW-extW {
+				aw = max(availW-extW, 0)
+				ah = aw * vr
+			}
+		}
+		w, h = aw, ah
 	case dom.TagAudio:
 		setOuter(300, 32)
 	default:
@@ -289,6 +344,11 @@ func (c *ctx) layoutReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, 
 	bo := h
 	if visible {
 		bo = c.paintReplaced(id, n, cs, g, rect)
+		if n.Tag != dom.TagVideo {
+			if pu := c.playURL(id, n); pu != "" {
+				c.attachPlay(id, pu, rect, hit0)
+			}
+		}
 	} else {
 		bo = h
 	}
@@ -419,7 +479,22 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 	case dom.TagImg:
 		inner := types.Rect{X: r.X + g.bl + g.pl, Y: r.Y + g.bt + g.pt, W: max(r.W-g.bl-g.br-g.pl-g.pr, 0), H: max(r.H-g.bt-g.bb-g.pt-g.pb, 0)}
 		src := strings.TrimSpace(c.attr(id, "src"))
-		c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawImage, Rect: inner, ImageURL: ResolveURL(c.base, src), ImageAlt: c.attr(id, "alt")})
+		cmd := types.DrawCmd{Op: types.DrawImage, Rect: inner, ImageAlt: c.attr(id, "alt"), ImageFit: cs.ObjectFit.String()}
+		if isDataURI(src) {
+			cmd.ImageBytes = c.decodeDataImage(src, inner.W, inner.H, cs.Color)
+		} else {
+			cmd.ImageURL = ResolveURL(c.base, src)
+		}
+		c.cmds = append(c.cmds, cmd)
+	case dom.TagSvg:
+		inner := types.Rect{X: r.X + g.bl + g.pl, Y: r.Y + g.bt + g.pt, W: max(r.W-g.bl-g.br-g.pl-g.pr, 0), H: max(r.H-g.bt-g.bb-g.pt-g.pb, 0)}
+		if inner.W >= 0.5 && inner.H >= 0.5 {
+			if png := c.rasterSVG(serializeSVG(c.doc, id), inner.W, inner.H, cs.Color); len(png) > 0 {
+				c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawImage, Rect: inner, ImageBytes: png})
+			}
+		}
+	case dom.TagVideo:
+		c.paintVideo(id, cs, g, r)
 	case dom.TagInput:
 		t := c.inputType(id)
 		switch t {
@@ -549,4 +624,128 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 		return ctlBase
 	}
 	return base
+}
+
+// svgViewBox parses a "minX minY w h" viewBox attribute.
+func svgViewBox(v string) (w, h float32) {
+	f := strings.FieldsFunc(v, func(r rune) bool { return r == ' ' || r == ',' || r == '\t' || r == '\n' })
+	if len(f) != 4 {
+		return 0, 0
+	}
+	w, ok1 := css.ParseNumber(f[2])
+	h, ok2 := css.ParseNumber(f[3])
+	if !ok1 || !ok2 || w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	return w, h
+}
+
+// playURL returns the validated http(s) media URL of a data-cobalt-play
+// attribute ("" if absent or unsafe).
+func (c *ctx) playURL(id dom.NodeID, n *dom.Node) string {
+	if n.Type != dom.ElementNode || n.Tag == dom.TagVideo || len(n.Attrs) == 0 {
+		return ""
+	}
+	v := strings.TrimSpace(c.attr(id, "data-cobalt-play"))
+	if v == "" {
+		return ""
+	}
+	if u := ResolveURL(c.base, v); isHTTPURL(u) {
+		return u
+	}
+	return ""
+}
+
+// attachPlay converts a button hit region into a video hit, or appends one.
+func (c *ctx) attachPlay(id dom.NodeID, url string, r types.Rect, hit0 int) {
+	for i := hit0; i < len(c.hits); i++ {
+		if k := c.hits[i].Kind; k == types.HitButton || k == types.HitSubmit {
+			c.hits[i].Kind = types.HitVideo
+			c.hits[i].ID = "play-" + strconv.Itoa(int(id))
+			c.hits[i].MediaURL = url
+			if c.hits[i].Label == "" {
+				c.hits[i].Label = c.label(id)
+			}
+			return
+		}
+	}
+	c.hits = append(c.hits, types.HitRegion{ID: "play-" + strconv.Itoa(int(id)), Kind: types.HitVideo,
+		Rect: r, MediaURL: url, Label: c.label(id)})
+}
+
+// videoURL resolves <video src> -> first <source src> -> data-cobalt-play.
+func (c *ctx) videoURL(id dom.NodeID) string {
+	cands := []string{c.attr(id, "src")}
+	for ch := c.doc.Nodes[id].FirstChild; ch != dom.NoNode; ch = c.doc.Nodes[ch].NextSibling {
+		cn := &c.doc.Nodes[ch]
+		if !cn.Removed && cn.Type == dom.ElementNode && cn.Tag == dom.TagSource {
+			cands = append(cands, c.attr(ch, "src"))
+			break
+		}
+	}
+	cands = append(cands, c.attr(id, "data-cobalt-play"))
+	for _, v := range cands {
+		if v = strings.TrimSpace(v); v == "" {
+			continue
+		}
+		if u := ResolveURL(c.base, v); isHTTPURL(u) {
+			return u
+		}
+	}
+	return ""
+}
+
+var (
+	videoCard   = types.Color{R: 0x14, G: 0x18, B: 0x20, A: 255}
+	videoBorder = types.Color{R: 0x33, G: 0x41, B: 0x55, A: 255}
+)
+
+func (c *ctx) paintVideo(id dom.NodeID, cs *css.ComputedStyle, g geom, r types.Rect) {
+	mediaURL := c.videoURL(id)
+	inner := types.Rect{X: r.X + g.bl + g.pl, Y: r.Y + g.bt + g.pt, W: max(r.W-g.bl-g.br-g.pl-g.pr, 0), H: max(r.H-g.bt-g.bb-g.pt-g.pb, 0)}
+	poster := strings.TrimSpace(c.attr(id, "poster"))
+	drewPoster := false
+	if poster != "" {
+		cmd := types.DrawCmd{Op: types.DrawImage, Rect: inner, ImageFit: "cover", Radius: cs.BorderRadius}
+		if isDataURI(poster) {
+			if b := c.decodeDataImage(poster, inner.W, inner.H, cs.Color); len(b) > 0 {
+				cmd.ImageBytes, drewPoster = b, true
+			}
+		} else if u := ResolveURL(c.base, poster); isSafeSubresourceURL(u) {
+			cmd.ImageURL, drewPoster = u, true
+		}
+		if drewPoster {
+			c.cmds = append(c.cmds, cmd)
+		}
+	}
+	pill := types.Color{R: 0, G: 0, B: 0, A: 150}
+	if !drewPoster {
+		c.cmds = append(c.cmds,
+			types.DrawCmd{Op: types.DrawRoundedRect, Rect: inner, Color: c.col(videoCard), Radius: 8},
+			types.DrawCmd{Op: types.DrawBorder, Rect: inner, BorderWidth: 1, Color: c.col(videoBorder), Radius: 8})
+		pill = types.Color{R: 0xff, G: 0xff, B: 0xff, A: 40}
+	}
+	d := min(max(min(inner.W, inner.H)*0.25, 28), 64)
+	if inner.W >= d && inner.H >= d {
+		pr := types.Rect{X: inner.X + (inner.W-d)/2, Y: inner.Y + (inner.H-d)/2, W: d, H: d}
+		c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawRoundedRect, Rect: pr, Color: c.col(pill), Radius: d / 2})
+		tcs := *cs
+		tcs.Color = types.Color{R: 255, G: 255, B: 255, A: 255}
+		tcs.FontSize, tcs.LineHeight = d*0.42, d*0.5
+		tcs.TextAlign = types.TextAlignLeft
+		tcs.TextUnderline, tcs.TextStrikethrough = false, false
+		tw := measure("▶", tcs.FontSize, false, false, false)
+		c.emitText(types.Rect{X: pr.X + (d-tw)/2 + d*0.04, Y: pr.Y + (d-tcs.LineHeight)/2, W: tw, H: tcs.LineHeight}, "▶", &tcs, false)
+	}
+	if mediaURL != "" {
+		label := strings.TrimSpace(c.attr(id, "title"))
+		if label == "" {
+			label = strings.TrimSpace(c.attr(id, "aria-label"))
+		}
+		if label == "" {
+			label = "Play video"
+		}
+		c.hits = append(c.hits, types.HitRegion{ID: "video-" + strconv.Itoa(int(id)), Kind: types.HitVideo,
+			Rect: r, MediaURL: mediaURL, Label: label})
+	}
 }

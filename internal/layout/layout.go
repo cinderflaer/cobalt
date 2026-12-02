@@ -34,9 +34,10 @@ type geom struct {
 }
 
 type boxRef struct {
-	base    int // first reserved slot or -1
-	clip    bool
-	clipPad float32 // extra horizontal clip allowance for auto-width text-only boxes
+	base     int // first reserved slot or -1
+	clip     bool
+	clipPad  float32 // extra horizontal clip allowance for auto-width text-only boxes
+	visCount int     // number of reserved visual slots after the marker slot
 }
 
 type boxOpts struct {
@@ -83,6 +84,10 @@ type ctx struct {
 
 	minC, maxC []float32
 	hb         []uint8
+
+	fl        floatState // floats of the current block formatting context
+	clipDepth int        // number of enclosing clipping boxes
+	eng       *Engine    // owning engine (image cache); may be nil
 }
 
 func newCtx(doc *dom.Document, st *css.StyleTree, base string, vw, vh float32) *ctx {
@@ -153,7 +158,7 @@ func outOfFlow(cs *css.ComputedStyle) bool {
 func (c *ctx) isBlock(id dom.NodeID) bool {
 	cs := &c.st.Styles[id]
 	switch cs.Display {
-	case css.DisplayBlock, css.DisplayListItem, css.DisplayFlex, css.DisplayTable,
+	case css.DisplayBlock, css.DisplayListItem, css.DisplayFlex, css.DisplayGrid, css.DisplayTable,
 		css.DisplayTableRow, css.DisplayTableRowGroup, css.DisplayTableCell:
 		return true
 	case css.DisplayInline:
@@ -189,7 +194,7 @@ func (c *ctx) inlineHasBlock(id dom.NodeID) bool {
 }
 
 func isBFC(cs *css.ComputedStyle) bool {
-	return cs.OverflowX != css.OverflowVisible || cs.OverflowY != css.OverflowVisible || outOfFlow(cs)
+	return cs.OverflowX != css.OverflowVisible || cs.OverflowY != css.OverflowVisible || outOfFlow(cs) || cs.Float != css.FloatNone
 }
 
 func (c *ctx) canCollapse(cs *css.ComputedStyle, n *dom.Node) bool {
@@ -244,7 +249,7 @@ func (c *ctx) hasFlowContent(id dom.NodeID) bool {
 
 func (c *ctx) isEmptyBox(id dom.NodeID, cs *css.ComputedStyle, g geom) bool {
 	n := &c.doc.Nodes[id]
-	if cs.Display != css.DisplayBlock || isReplaced(n.Tag) || isBFC(cs) {
+	if cs.Display != css.DisplayBlock || isReplaced(n.Tag) || isBFC(cs) || cs.Clear != css.ClearNone {
 		return false
 	}
 	if !cs.Height.IsAuto() && cs.Height.Value != 0 {
@@ -282,6 +287,9 @@ func (c *ctx) effTop(id dom.NodeID, availW float32) margins {
 func (c *ctx) layoutRoot() float32 {
 	h, pend := c.layoutFlow(c.doc.Root, 0, 0, c.vw, false)
 	h += pend.sum()
+	if c.fl.any() {
+		h = max(h, c.fl.maxBottom())
+	}
 	c.flushAbs(nil, types.Rect{X: 0, Y: 0, W: c.vw, H: max(c.vh, h)})
 	return h
 }
@@ -347,6 +355,10 @@ func (c *ctx) layoutFlow(id dom.NodeID, x, y0, w float32, skipTop bool) (float32
 			continue
 		}
 		flush()
+		if cs.Float != css.FloatNone {
+			c.layoutFloat(ch, cs, x, y+pend.sum(), w)
+			continue
+		}
 		g := c.geomOf(cs, w)
 		if c.isEmptyBox(ch, cs, g) {
 			pend.add(g.mt)
@@ -370,7 +382,16 @@ func (c *ctx) layoutFlow(id dom.NodeID, x, y0, w float32, skipTop bool) (float32
 		seen = true
 		y += pend.sum()
 		pend = margins{}
-		r := c.layoutBox(ch, x, y, w, defOpts)
+		bx, bw := x, w
+		if c.fl.any() {
+			if cs.Clear != css.ClearNone {
+				y = max(y, c.fl.clearY(clearBits(cs.Clear), y))
+			}
+			if c.besideFloats(ch, cs) {
+				y, bx, bw = c.fitBeside(ch, x, y, w)
+			}
+		}
+		r := c.layoutBox(ch, bx, y, bw, defOpts)
 		y += r.h
 		pend = r.mb
 	}
@@ -412,9 +433,11 @@ func (c *ctx) layoutBox(id dom.NodeID, x, y, availW float32, o boxOpts) boxRes {
 	disp := cs.Display
 	isTable := disp == css.DisplayTable
 	isFlex := disp == css.DisplayFlex || disp == css.DisplayInlineFlex
-	if disp == css.DisplayInlineBlock || disp == css.DisplayInlineFlex {
+	isGrid := disp == css.DisplayGrid || disp == css.DisplayInlineGrid
+	if disp == css.DisplayInlineBlock || disp == css.DisplayInlineFlex || disp == css.DisplayInlineGrid || cs.Float != css.FloatNone {
 		o.shrink = true
 	}
+	newBFC := o.bfc || o.shrink || o.forceW >= 0 || isBFC(cs) || isFlex || isGrid || isTable || disp == css.DisplayTableCell
 	if outOfFlow(cs) {
 		o.bfc = true
 	}
@@ -499,11 +522,13 @@ func (c *ctx) layoutBox(id dom.NodeID, x, y, availW float32, o boxOpts) boxRes {
 	cmdStart, hitStart := len(c.cmds), len(c.hits)
 	visible := cs.Visibility == css.VisibilityVisible
 	ref := c.reserve(cs)
-	if ref.clip && shrinkFits && !cs.HasBackground && !hasBorder(cs) {
+	if ref.clip && !cs.HasBackground && !hasBorder(cs) &&
+		(shrinkFits || (cs.WhiteSpace != css.WhiteSpaceNowrap && cs.TextOverflow != css.TextOverflowEllipsis)) {
 		ref.clipPad = 2
 	}
+	playURL := c.playURL(id, n)
 	linkHit := -1
-	if n.Tag == dom.TagA && visible {
+	if n.Tag == dom.TagA && visible && playURL == "" {
 		if href := c.attr(id, "href"); href != "" {
 			linkHit = len(c.hits)
 			c.hits = append(c.hits, types.HitRegion{
@@ -528,13 +553,32 @@ func (c *ctx) layoutBox(id dom.NodeID, x, y, availW float32, o boxOpts) boxRes {
 	startLines := c.lineN
 	var contentH float32
 	var pend margins
+	var savedFl floatState
+	if newBFC {
+		savedFl = c.fl
+		c.fl = floatState{}
+	}
+	if ref.clip {
+		c.clipDepth++
+	}
 	switch {
 	case isTable:
 		contentH = c.tableContent(id, cx, cy, contentW)
 	case isFlex:
 		contentH = c.flexContent(id, cs, cx, cy, contentW, fixedH)
+	case isGrid:
+		contentH = c.gridContent(id, cs, cx, cy, contentW, fixedH)
 	default:
 		contentH, pend = c.layoutFlow(id, cx, cy, contentW, skipTop)
+	}
+	if ref.clip {
+		c.clipDepth--
+	}
+	if newBFC {
+		if c.fl.any() {
+			contentH = max(contentH, c.fl.maxBottom()-cy)
+		}
+		c.fl = savedFl
 	}
 
 	mbOut := margins{}
@@ -577,7 +621,7 @@ func (c *ctx) layoutBox(id dom.NodeID, x, y, availW float32, o boxOpts) boxRes {
 	c.fillBox(ref, rect, cs)
 	if n.Tag == dom.TagHr && visible && g.bt > 0 && !cs.HasBackground {
 		if ref.base >= 0 {
-			for i := 1; i < 6; i++ {
+			for i := 1; i <= ref.visCount; i++ {
 				c.cmds[ref.base+i] = types.DrawCmd{Op: opNoop, Rect: rect}
 			}
 		}
@@ -588,6 +632,10 @@ func (c *ctx) layoutBox(id dom.NodeID, x, y, availW float32, o boxOpts) boxRes {
 	}
 	if linkHit >= 0 {
 		c.hits[linkHit].Rect = rect
+	}
+	if playURL != "" && visible {
+		c.hits = append(c.hits, types.HitRegion{ID: "play-" + strconv.Itoa(int(id)), Kind: types.HitVideo,
+			Rect: rect, MediaURL: playURL, Label: c.label(id)})
 	}
 	if positioned {
 		c.flushAbs(cont, types.Rect{X: bx + g.bl, Y: y + g.bt, W: max(outerW-g.bl-g.br, 0), H: max(h-g.bt-g.bb, 0)})

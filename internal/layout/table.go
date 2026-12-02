@@ -352,7 +352,7 @@ func (c *ctx) tableContent(id dom.NodeID, cx, cy, cw float32) float32 {
 					}
 					start := p.c0
 					if p.res.ref.base >= 0 {
-						start = p.res.ref.base + 6
+						start = p.res.ref.base + 1 + p.res.ref.visCount
 						if p.res.ref.clip {
 							start++
 						}

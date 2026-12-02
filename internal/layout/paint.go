@@ -22,25 +22,44 @@ func hasBorder(cs *css.ComputedStyle) bool {
 // Slot 0 is a no-op carrying the border box so it tracks shifts.
 func (c *ctx) reserve(cs *css.ComputedStyle) boxRef {
 	clip := cs.OverflowX != css.OverflowVisible || cs.OverflowY != css.OverflowVisible
-	vis := cs.Visibility == css.VisibilityVisible && (cs.HasBackground || hasBorder(cs))
+	extra := len(cs.BoxShadows) > 0 || cs.BackgroundImage != "" || cs.BackgroundGradient != nil
+	vis := cs.Visibility == css.VisibilityVisible && (cs.HasBackground || hasBorder(cs) || len(cs.BoxShadows) > 0)
 	if !clip && !vis {
 		return boxRef{base: -1}
 	}
 	base := len(c.cmds)
-	n := 6
+	visSlots := 5
+	if extra {
+		// shadows + bg color + gradient + image + up to four border strips
+		visSlots = len(cs.BoxShadows) + 7
+	}
+	n := 1 + visSlots
 	if clip {
-		n = 7
+		n++
 	}
 	for i := 0; i < n; i++ {
 		c.cmds = append(c.cmds, types.DrawCmd{Op: opNoop})
 	}
-	return boxRef{base: base, clip: clip}
+	return boxRef{base: base, clip: clip, visCount: visSlots}
 }
 
-// visual appends background + border commands for rect r.
+func (c *ctx) shadowCmd(r types.Rect, cs *css.ComputedStyle, sh *css.BoxShadow) types.DrawCmd {
+	return types.DrawCmd{Op: types.DrawBoxShadow, Rect: r, Radius: cs.BorderRadius, Color: c.col(sh.Color),
+		ShadowOffsetX: sh.OffsetX, ShadowOffsetY: sh.OffsetY, ShadowBlur: sh.Blur, ShadowSpread: sh.Spread, ShadowInset: sh.Inset}
+}
+
+// visual appends shadow, background and border commands for rect r.
 func (c *ctx) visual(dst []types.DrawCmd, r types.Rect, cs *css.ComputedStyle, left, right bool) []types.DrawCmd {
 	if cs.Visibility != css.VisibilityVisible {
 		return dst
+	}
+	full := left && right
+	if full && len(cs.BoxShadows) > 0 {
+		for i := len(cs.BoxShadows) - 1; i >= 0; i-- {
+			if sh := &cs.BoxShadows[i]; !sh.Inset {
+				dst = append(dst, c.shadowCmd(r, cs, sh))
+			}
+		}
 	}
 	if cs.HasBackground && cs.BackgroundColor.A > 0 {
 		cmd := types.DrawCmd{Op: types.DrawFillRect, Rect: r, Color: c.col(cs.BackgroundColor)}
@@ -49,6 +68,37 @@ func (c *ctx) visual(dst []types.DrawCmd, r types.Rect, cs *css.ComputedStyle, l
 			cmd.Radius = cs.BorderRadius
 		}
 		dst = append(dst, cmd)
+	}
+	if g := cs.BackgroundGradient; g != nil && len(g.Stops) > 0 {
+		stops := make([]types.GradientStop, len(g.Stops))
+		for i, st := range g.Stops {
+			stops[i] = types.GradientStop{Color: c.col(st.Color), Pos: st.Pos}
+		}
+		dst = append(dst, types.DrawCmd{Op: types.DrawLinearGradient, Rect: r, Radius: cs.BorderRadius,
+			GradientAngle: g.Angle, GradientStops: stops})
+	}
+	if cs.BackgroundImage != "" {
+		cmd := types.DrawCmd{Op: types.DrawImage, Rect: r, Radius: cs.BorderRadius,
+			ImageFit: cs.BackgroundSize.FitString(), ImageRepeat: cs.BackgroundRepeat.String(),
+			ImagePosX: cs.BackgroundPosX, ImagePosY: cs.BackgroundPosY}
+		ok := false
+		if isDataURI(cs.BackgroundImage) {
+			if b := c.decodeDataImage(cs.BackgroundImage, r.W, r.H, cs.Color); len(b) > 0 {
+				cmd.ImageBytes, ok = b, true
+			}
+		} else if u := ResolveURL(c.base, cs.BackgroundImage); u != "" && isSafeSubresourceURL(u) {
+			cmd.ImageURL, ok = u, true
+		}
+		if ok {
+			dst = append(dst, cmd)
+		}
+	}
+	if full && len(cs.BoxShadows) > 0 {
+		for i := len(cs.BoxShadows) - 1; i >= 0; i-- {
+			if sh := &cs.BoxShadows[i]; sh.Inset {
+				dst = append(dst, c.shadowCmd(r, cs, sh))
+			}
+		}
 	}
 	bt, br, bb, bl := cs.BorderTopWidth, cs.BorderRightWidth, cs.BorderBottomWidth, cs.BorderLeftWidth
 	if !left {
@@ -85,10 +135,15 @@ func (c *ctx) fillBox(ref boxRef, r types.Rect, cs *css.ComputedStyle) {
 	if ref.base < 0 {
 		return
 	}
-	var buf [5]types.DrawCmd
-	vis := c.visual(buf[:0], r, cs, true, true)
+	var vis []types.DrawCmd
+	if ref.visCount <= 5 {
+		var buf [5]types.DrawCmd
+		vis = c.visual(buf[:0], r, cs, true, true)
+	} else {
+		vis = c.visual(make([]types.DrawCmd, 0, ref.visCount), r, cs, true, true)
+	}
 	c.cmds[ref.base] = types.DrawCmd{Op: opNoop, Rect: r}
-	for i := 0; i < 5; i++ {
+	for i := 0; i < ref.visCount; i++ {
 		if i < len(vis) {
 			c.cmds[ref.base+1+i] = vis[i]
 		} else {
@@ -96,7 +151,7 @@ func (c *ctx) fillBox(ref boxRef, r types.Rect, cs *css.ComputedStyle) {
 		}
 	}
 	if ref.clip {
-		c.cmds[ref.base+6] = types.DrawCmd{Op: types.DrawClipPush, Rect: types.Rect{
+		c.cmds[ref.base+1+ref.visCount] = types.DrawCmd{Op: types.DrawClipPush, Rect: types.Rect{
 			X: r.X + cs.BorderLeftWidth, Y: r.Y + cs.BorderTopWidth,
 			W: max(r.W-cs.BorderLeftWidth-cs.BorderRightWidth, 0) + ref.clipPad,
 			H: max(r.H-cs.BorderTopWidth-cs.BorderBottomWidth, 0)}}

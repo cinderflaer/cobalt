@@ -64,6 +64,8 @@ func (c *ctx) contentIntrinsic(id dom.NodeID) (float32, float32) {
 		mn, mx = c.tableIntrinsic(id)
 	case css.DisplayFlex, css.DisplayInlineFlex:
 		mn, mx = c.flexIntrinsic(id, cs)
+	case css.DisplayGrid, css.DisplayInlineGrid:
+		mn, mx = c.gridIntrinsic(id, cs)
 	default:
 		mn, mx = c.flowIntrinsic(id)
 	}
@@ -149,6 +151,12 @@ func (c *ctx) flowIntrinsic(id dom.NodeID) (float32, float32) {
 			}
 			if cn.Tag == dom.TagBr {
 				flush()
+				continue
+			}
+			if cs.Float != css.FloatNone {
+				mn, mx := c.outerIntrinsic(ch)
+				minAll = max(minAll, mn)
+				runMax += mx
 				continue
 			}
 			if c.isBlock(ch) {
