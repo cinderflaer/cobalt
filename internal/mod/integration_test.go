@@ -58,10 +58,18 @@ func itHas(css []string, s string) bool { return strings.Contains(strings.Join(c
 
 func TestBuiltinInventory(t *testing.T) {
 	m := itMgr(t)
-	for _, mi := range m.ListMods() {
+	all := m.ListMods()
+	if len(all) != 4 {
+		t.Fatalf("expected 4 built-in mods (clean-links, cobalt-reader, data-poisoning, ublock-origin), got %d: %+v", len(all), all)
+	}
+	for _, mi := range all {
 		if mi.LastError != "" {
 			t.Errorf("%s LastError=%q", mi.ID, mi.LastError)
 		}
+	}
+	cl := itInfo(t, m, "clean-links")
+	if !cl.Enabled || m.IsCore("clean-links") || !cl.HasJS {
+		t.Errorf("cl %+v", cl)
 	}
 	dp := itInfo(t, m, "data-poisoning")
 	if !dp.Enabled || !m.IsCore("data-poisoning") {
@@ -152,6 +160,10 @@ func TestUBlockEndToEnd(t *testing.T) {
 
 func TestDataPoisoningEndToEnd(t *testing.T) {
 	m := itMgr(t)
+	// Disable clean-links so data-poisoning's query-param decoy rewriter is exercised directly.
+	if err := m.SetEnabled("clean-links", false); err != nil {
+		t.Fatal(err)
+	}
 	u := "https://shop.example.org/item?id=42&utm_source=google&fbclid=real123"
 	c := itReq(u, "", "document")
 	if err := m.RunRequestHooks(c); err != nil {
@@ -181,6 +193,416 @@ func TestDataPoisoningEndToEnd(t *testing.T) {
 	_ = m.RunResponseHooks(r)
 	if sc := r.Headers.Get("Set-Cookie"); strings.Contains(sc, "real") || !strings.HasPrefix(sc, "_ga=") {
 		t.Errorf("cookie not poisoned: %q", sc)
+	}
+}
+
+func TestCleanLinksRelaysAndTracking(t *testing.T) {
+	m := itMgr(t)
+
+	cases := []struct {
+		name      string
+		in        string
+		want      string
+		unwrapped bool
+	}{
+		{
+			name:      "google /url q",
+			in:        "https://www.google.com/url?q=https%3A%2F%2Fexample.org%2Ffile.tar.gz%3Futm_source%3Dgoogle&sa=U&ved=2ahU",
+			want:      "https://example.org/file.tar.gz",
+			unwrapped: true,
+		},
+		{
+			name:      "google co.uk /url url",
+			in:        "https://www.google.co.uk/url?url=https%3A%2F%2Fdocs.example.org%2Fguide%3Fpage%3D2",
+			want:      "https://docs.example.org/guide?page=2",
+			unwrapped: true,
+		},
+		{
+			name:      "google amp",
+			in:        "https://www.google.com/amp/s/news.example.org/story/42?utm_medium=amp#top",
+			want:      "https://news.example.org/story/42#top",
+			unwrapped: true,
+		},
+		{
+			name:      "ampproject cdn",
+			in:        "https://news-example-org.cdn.ampproject.org/c/s/news.example.org/post?fbclid=xyz",
+			want:      "https://news.example.org/post",
+			unwrapped: true,
+		},
+		{
+			name:      "facebook l.php",
+			in:        "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.org%2Farticle%3Fid%3D9%26fbclid%3DIwAR1&h=AT0xyz",
+			want:      "https://example.org/article?id=9",
+			unwrapped: true,
+		},
+		{
+			name:      "facebook mobile lm.facebook.com",
+			in:        "https://lm.facebook.com/l.php?u=https%3A%2F%2Fexample.org%2Fm",
+			want:      "https://example.org/m",
+			unwrapped: true,
+		},
+		{
+			name:      "instagram l.instagram.com",
+			in:        "https://l.instagram.com/?u=https%3A%2F%2Fexample.org%2Fbio%3Figshid%3Dabc&e=AT1",
+			want:      "https://example.org/bio",
+			unwrapped: true,
+		},
+		{
+			name:      "messenger l.messenger.com",
+			in:        "https://l.messenger.com/l.php?u=https%3A%2F%2Fexample.org%2Fchat",
+			want:      "https://example.org/chat",
+			unwrapped: true,
+		},
+		{
+			name:      "youtube redirect",
+			in:        "https://www.youtube.com/redirect?event=video_description&q=https%3A%2F%2Fgithub.com%2Fgolang%2Fgo%3Futm_source%3Dyt&redir_token=QUFF",
+			want:      "https://github.com/golang/go",
+			unwrapped: true,
+		},
+		{
+			name:      "reddit out.reddit.com",
+			in:        "https://out.reddit.com/t3_abc?url=https%3A%2F%2Fexample.org%2Fthread&token=tok",
+			want:      "https://example.org/thread",
+			unwrapped: true,
+		},
+		{
+			name:      "steam linkfilter u",
+			in:        "https://steamcommunity.com/linkfilter/?u=https%3A%2F%2Fmods.example.org%2Fpack.zip",
+			want:      "https://mods.example.org/pack.zip",
+			unwrapped: true,
+		},
+		{
+			name:      "steam linkfilter url",
+			in:        "https://steamcommunity.com/linkfilter/?url=https%3A%2F%2Fmods.example.org%2Fpack2.zip",
+			want:      "https://mods.example.org/pack2.zip",
+			unwrapped: true,
+		},
+		{
+			name:      "outlook safelinks",
+			in:        "https://nam10.safelinks.protection.outlook.com/?url=https%3A%2F%2Ffiles.example.org%2Freport.pdf%3Fmc_cid%3D123&data=05&sdata=abc&reserved=0",
+			want:      "https://files.example.org/report.pdf",
+			unwrapped: true,
+		},
+		{
+			name:      "slack redir",
+			in:        "https://slack-redir.net/link?url=https%3A%2F%2Fdocs.example.org%2Frfc",
+			want:      "https://docs.example.org/rfc",
+			unwrapped: true,
+		},
+		{
+			name:      "duckduckgo /l/",
+			in:        "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fgo.dev%2Fdoc%2F&rut=123",
+			want:      "https://go.dev/doc/",
+			unwrapped: true,
+		},
+		{
+			name:      "bing /ck/a a1 base64url",
+			in:        "https://www.bing.com/ck/a?!&&p=123&u=a1aHR0cHM6Ly9leGFtcGxlLm9yZy9wYWdlP2lkPTQmdXRtX3NvdXJjZT1iaW5n&ntb=1",
+			want:      "https://example.org/page?id=4",
+			unwrapped: true,
+		},
+		{
+			name:      "yahoo r.search.yahoo.com",
+			in:        "https://r.search.yahoo.com/_ylt=Awr9/RV=2/RE=1700/RO=10/RU=https%3a%2f%2fexample.org%2fresult%3fgclid%3d99/RK=2/RS=abc-",
+			want:      "https://example.org/result",
+			unwrapped: true,
+		},
+		{
+			name:      "proofpoint v2",
+			in:        "https://urldefense.proofpoint.com/v2/url?u=https-3A__my-2Dsite.example.org_files_release.pdf-3Fid-3D9&d=DwMFAg",
+			want:      "https://my-site.example.org/files/release.pdf?id=9",
+			unwrapped: true,
+		},
+		{
+			name:      "proofpoint v3",
+			in:        "https://urldefense.com/v3/__https://example.org/files/spec.pdf?id=7&utm_campaign=mail__;!!AbCdEf$",
+			want:      "https://example.org/files/spec.pdf?id=7",
+			unwrapped: true,
+		},
+		{
+			name:      "linksynergy",
+			in:        "https://click.linksynergy.com/deeplink?id=1&mid=2&murl=https%3A%2F%2Fshop.example.org%2Fitem",
+			want:      "https://shop.example.org/item",
+			unwrapped: true,
+		},
+		{
+			name:      "skimresources",
+			in:        "https://go.skimresources.com/?id=1&url=https%3A%2F%2Fshop.example.org%2Fdeal",
+			want:      "https://shop.example.org/deal",
+			unwrapped: true,
+		},
+		{
+			name:      "redirectingat",
+			in:        "https://go.redirectingat.com/?id=1&url=https%3A%2F%2Fshop.example.org%2Fdeal2",
+			want:      "https://shop.example.org/deal2",
+			unwrapped: true,
+		},
+		{
+			name:      "tumblr redirect",
+			in:        "https://t.umblr.com/redirect?z=https%3A%2F%2Fblog.example.org%2Fpost&t=abc",
+			want:      "https://blog.example.org/post",
+			unwrapped: true,
+		},
+		{
+			name:      "vk away",
+			in:        "https://vk.com/away.php?to=https%3A%2F%2Fexample.org%2Fnews&post=1",
+			want:      "https://example.org/news",
+			unwrapped: true,
+		},
+		{
+			name:      "gate.sc",
+			in:        "https://gate.sc/?url=https%3A%2F%2Fmusic.example.org%2Ftrack",
+			want:      "https://music.example.org/track",
+			unwrapped: true,
+		},
+		{
+			name:      "exit.sc",
+			in:        "https://exit.sc/?url=https%3A%2F%2Fmusic.example.org%2Falbum",
+			want:      "https://music.example.org/album",
+			unwrapped: true,
+		},
+		{
+			name:      "href.li",
+			in:        "https://href.li/?https://files.example.org/archive.zip",
+			want:      "https://files.example.org/archive.zip",
+			unwrapped: true,
+		},
+		{
+			name:      "zhihu",
+			in:        "https://link.zhihu.com/?target=https%3A%2F%2Fpaper.example.org%2Fpdf",
+			want:      "https://paper.example.org/pdf",
+			unwrapped: true,
+		},
+		{
+			name:      "deref-gmx",
+			in:        "https://deref-gmx.net/mail/client/abc/dereferrer/?redirectUrl=https%3A%2F%2Fexample.org%2Fdoc",
+			want:      "https://example.org/doc",
+			unwrapped: true,
+		},
+		{
+			name:      "deref-web.de",
+			in:        "https://deref-web.de/mail/client/abc/dereferrer/?redirectUrl=https%3A%2F%2Fexample.org%2Fdoc2",
+			want:      "https://example.org/doc2",
+			unwrapped: true,
+		},
+		{
+			name:      "awstrack.me",
+			in:        "https://abc.r.us-east-1.awstrack.me/L0/https:%2F%2Fexample.org%2Fdl%3Fid%3D3%26utm_source%3Dses/1/0100018a",
+			want:      "https://example.org/dl?id=3",
+			unwrapped: true,
+		},
+		{
+			name:      "generic file download relay",
+			in:        "https://relay.example.net/download?url=https%3A%2F%2Fcdn.example.org%2Fdistro.iso",
+			want:      "https://cdn.example.org/distro.iso",
+			unwrapped: true,
+		},
+		{
+			name:      "generic /dl/ relay",
+			in:        "https://mirror-hop.example.net/dl/start?target=https%3A%2F%2Fcdn.example.org%2Fapp.tar.gz",
+			want:      "https://cdn.example.org/app.tar.gz",
+			unwrapped: true,
+		},
+		{
+			name:      "chained 3-hop relay + tracking + fragment",
+			in:        "https://www.google.com/url?q=" + "https%3A%2F%2Fnam01.safelinks.protection.outlook.com%2F%3Furl%3Dhttps%253A%252F%252Fl.facebook.com%252Fl.php%253Fu%253Dhttps%25253A%25252F%25252Fcdn.example.org%25252Ffile.zip%25253Fid%25253D5%252526utm_source%25253Dnl%252526fbclid%25253Dxyz%252523sha256",
+			want:      "https://cdn.example.org/file.zip?id=5#sha256",
+			unwrapped: true,
+		},
+		{
+			name:      "tracking params stripped, functional preserved",
+			in:        "https://example.org/search?q=cobalt&page=2&sort=date&lang=en&utm_source=tw&utm_medium=social&fbclid=1&gclid=2&gbraid=3&wbraid=4&msclkid=5&si=6&srsltid=7&pk_campaign=8&mtm_source=9&hsa_cam=10&_hsenc=11&mkt_tok=12#results",
+			want:      "https://example.org/search?q=cobalt&page=2&sort=date&lang=en#results",
+			unwrapped: false,
+		},
+		{
+			name:      "youtube watch keeps v and t, strips si",
+			in:        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s&si=tracktoken",
+			want:      "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+			unwrapped: false,
+		},
+		{
+			name:      "amazon junk params and /ref= stripped",
+			in:        "https://www.amazon.com/dp/B08N5WRWNW/ref=sr_1_1?tag=aff-20&linkCode=ll1&psc=1&pd_rd_w=abc&pf_rd_p=def&qid=1700&sr=8-1&sprefix=book&crid=XYZ&dib=1&dib_tag=se&ascsubtag=sub",
+			want:      "https://www.amazon.com/dp/B08N5WRWNW",
+			unwrapped: false,
+		},
+		{
+			name:      "non-amazon tag param preserved",
+			in:        "https://blog.example.org/posts?tag=golang&page=3&utm_campaign=launch",
+			want:      "https://blog.example.org/posts?tag=golang&page=3",
+			unwrapped: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := itReq(tc.in, "", "document")
+			if err := m.RunRequestHooks(c); err != nil {
+				t.Fatal(err)
+			}
+			if c.Cancel {
+				t.Fatalf("unexpected cancel for %s", tc.in)
+			}
+			if c.URL != tc.want {
+				t.Errorf("URL = %q, want %q", c.URL, tc.want)
+			}
+			if c.Metadata["clean_links_original"] != tc.in {
+				t.Errorf("clean_links_original = %q, want %q", c.Metadata["clean_links_original"], tc.in)
+			}
+			if tc.unwrapped && c.Metadata["clean_links_unwrapped"] != "true" {
+				t.Errorf("expected clean_links_unwrapped=true, got %+v", c.Metadata)
+			}
+			if !tc.unwrapped && c.Metadata["clean_links_unwrapped"] == "true" {
+				t.Errorf("unexpected clean_links_unwrapped=true on param-only clean: %+v", c.Metadata)
+			}
+		})
+	}
+}
+
+func TestCleanLinksSecurityAndAuthGuards(t *testing.T) {
+	m := itMgr(t)
+
+	mustNotChange := []struct {
+		name string
+		url  string
+	}{
+		{"javascript scheme", "https://www.google.com/url?q=javascript%3Aalert(1)"},
+		{"cobalt scheme", "https://www.google.com/url?q=cobalt%3A%2F%2Fmods"},
+		{"file scheme", "https://www.google.com/url?q=file%3A%2F%2F%2Fetc%2Fpasswd"},
+		{"data scheme", "https://www.google.com/url?q=data%3Atext%2Fhtml%2C%3Cscript%3Ealert(1)%3C%2Fscript%3E"},
+		{"scheme relative", "https://www.google.com/url?q=%2F%2Fevil.example%2Fphish"},
+		{"empty host", "https://www.google.com/url?q=https%3A%2F%2F"},
+		{"crlf injection", "https://www.google.com/url?q=https%3A%2F%2Fexample.org%0d%0aX-Injected%3A1"},
+		{"oauth google", "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=https%3A%2F%2Fapp.example.org%2Fcb&response_type=code"},
+		{"oauth github", "https://github.com/login/oauth/authorize?client_id=123&redirect_uri=https%3A%2F%2Fapp.example.org%2Fcb"},
+		{"auth redirect path", "https://example.org/auth/redirect?redirect_uri=https%3A%2F%2Fapp.example.org%2Fcb"},
+		{"login next", "https://auth.example.org/login?next=https%3A%2F%2Fapp.example.org%2Fhome"},
+		{"signin continue", "https://example.org/signin?continue=https%3A%2F%2Fexample.org%2Fdashboard"},
+		{"sso saml", "https://sso.corp.example/saml/redirect?url=https%3A%2F%2Fintranet.example"},
+		{"logout redirect", "https://example.org/logout?redirect=https%3A%2F%2Fexample.org%2F"},
+		{"normal clean url", "https://example.org/docs?q=search&p=1#intro"},
+	}
+
+	for _, tc := range mustNotChange {
+		t.Run(tc.name, func(t *testing.T) {
+			c := itReq(tc.url, "", "document")
+			if err := m.RunRequestHooks(c); err != nil {
+				t.Fatal(err)
+			}
+			if c.URL != tc.url {
+				t.Errorf("URL mutated from %q to %q", tc.url, c.URL)
+			}
+			if c.Metadata["clean_links_unwrapped"] == "true" {
+				t.Errorf("unexpected clean_links_unwrapped=true for %q", tc.url)
+			}
+		})
+	}
+}
+
+func TestCleanLinksDOMAndToggle(t *testing.T) {
+	m := itMgr(t)
+
+	html := `<!doctype html><html><body>
+<a class="res" href="https://www.google.com/url?q=https%3A%2F%2Fcdn.example.org%2Ffile.zip%3Futm_source%3Dsearch&amp;sa=U">Download</a>
+<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fgo.dev%2Fdl%2F">Go</a>
+<a href='https://out.reddit.com/t3_1?url=https%3A%2F%2Fexample.org%2Fstory%3Fid%3D7%26fbclid%3Dabc'>Reddit</a>
+<a href="/article?id=5&utm_medium=nav">Relative</a>
+<a href="https://www.google.com/url?q=javascript%3Aalert(1)">Bad</a>
+<a href="https://github.com/login/oauth/authorize?client_id=1&redirect_uri=https%3A%2F%2Fapp.test%2Fcb">OAuth</a>
+<script>var untouched = '<a href="https://out.reddit.com/?url=https%3A%2F%2Fexample.org%2Fscript">';</script>
+</body></html>`
+
+	doc := &types.ModHookContext{URL: "https://search.example.org/", HTML: html, Headers: http.Header{}, Metadata: map[string]string{}}
+	if err := m.RunDOMHooks(doc); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{
+		`href="https://cdn.example.org/file.zip"`,
+		`href="https://go.dev/dl/"`,
+		`href='https://example.org/story?id=7'`,
+		`href="/article?id=5"`,
+		`href="https://www.google.com/url?q=javascript%3Aalert(1)"`,
+		`href="https://github.com/login/oauth/authorize?client_id=1&redirect_uri=https%3A%2F%2Fapp.test%2Fcb"`,
+		`var untouched = '<a href="https://out.reddit.com/?url=https%3A%2F%2Fexample.org%2Fscript">';`,
+	} {
+		if !strings.Contains(doc.HTML, want) {
+			t.Errorf("DOM missing %q\ngot HTML:\n%s", want, doc.HTML)
+		}
+	}
+	if doc.Metadata["clean_links_dom_cleaned"] != "4" {
+		t.Errorf("clean_links_dom_cleaned = %q, want 4", doc.Metadata["clean_links_dom_cleaned"])
+	}
+
+	// Toggle OFF -> no rewriting in onRequest or onDOM.
+	if err := m.SetEnabled("clean-links", false); err != nil {
+		t.Fatal(err)
+	}
+	relayURL := "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.org%2Fdoc"
+	c := itReq(relayURL, "", "document")
+	_ = m.RunRequestHooks(c)
+	if c.URL != relayURL {
+		t.Errorf("disabled clean-links still rewrote request: %q", c.URL)
+	}
+	docOff := &types.ModHookContext{URL: "https://search.example.org/", HTML: html, Headers: http.Header{}, Metadata: map[string]string{}}
+	_ = m.RunDOMHooks(docOff)
+	if docOff.HTML != html {
+		t.Errorf("disabled clean-links still rewrote DOM")
+	}
+
+	// Toggle back ON -> works again.
+	if err := m.SetEnabled("clean-links", true); err != nil {
+		t.Fatal(err)
+	}
+	c2 := itReq(relayURL, "", "document")
+	_ = m.RunRequestHooks(c2)
+	if c2.URL != "https://example.org/doc" {
+		t.Errorf("re-enabled clean-links did not unwrap: %q", c2.URL)
+	}
+	if errStr := itInfo(t, m, "clean-links").LastError; errStr != "" {
+		t.Errorf("clean-links recorded unexpected LastError: %q", errStr)
+	}
+}
+
+func TestCleanLinksLargeDOMAndMalformedInput(t *testing.T) {
+	m := itMgr(t)
+
+	// Malformed percent encoding and broken base64 must never throw or error.
+	for _, weird := range []string{
+		"https://www.google.com/url?q=%ZZ%2",
+		"https://www.bing.com/ck/a?u=a1!!!not-base64!!!",
+		"https://urldefense.proofpoint.com/v2/url?u=-ZZ_bad",
+		"https://example.org/page?%ZZ=1&utm_source=x&id=2",
+	} {
+		c := itReq(weird, "", "document")
+		if err := m.RunRequestHooks(c); err != nil {
+			t.Fatalf("RunRequestHooks(%q): %v", weird, err)
+		}
+	}
+
+	// Large HTML (~50KB, 50 unique relay links + 150 normal links) must scan linearly inside goja's 50ms timeout.
+	var b strings.Builder
+	b.WriteString("<!doctype html><html><body>")
+	for i := 0; i < 50; i++ {
+		b.WriteString(`<article class="card"><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit. `)
+		b.WriteString(`<a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fdoc%3Fid%3D` + string(rune('a'+(i%26))) + string(rune('0'+(i%10))) + `%26utm_source%3Dddg">Link</a>`)
+		b.WriteString(` <a href="https://example.org/plain">Plain</a> <a href="/about">About</a> <a href="#top">Top</a></p></article>`)
+	}
+	b.WriteString("</body></html>")
+
+	doc := &types.ModHookContext{URL: "https://duckduckgo.com/html/?q=test", HTML: b.String(), Headers: http.Header{}, Metadata: map[string]string{}}
+	if err := m.RunDOMHooks(doc); err != nil {
+		t.Fatal(err)
+	}
+	if errStr := itInfo(t, m, "clean-links").LastError; errStr != "" {
+		t.Fatalf("clean-links LastError after large DOM / malformed inputs: %q", errStr)
+	}
+	if doc.Metadata["clean_links_dom_cleaned"] != "50" {
+		t.Errorf("clean_links_dom_cleaned = %q, want 50", doc.Metadata["clean_links_dom_cleaned"])
+	}
+	if strings.Contains(doc.HTML, "duckduckgo.com/l/") {
+		t.Errorf("relay links remained in large DOM")
 	}
 }
 

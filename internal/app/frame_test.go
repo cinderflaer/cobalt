@@ -79,6 +79,14 @@ func TestFrameMountsCoreModulesAndBuiltins(t *testing.T) {
 	}
 
 	// Built-in toggleable mods live on the exact same ModManager.
+	cleanLinks, ok := byID["clean-links"]
+	if !ok || !cleanLinks.Enabled || f.ModManager.IsCore("clean-links") {
+		t.Fatalf("expected toggleable enabled clean-links mod, got %+v", cleanLinks)
+	}
+	if err := f.ModManager.SetEnabled("clean-links", false); err != nil {
+		t.Fatalf("expected clean-links to be toggleable: %v", err)
+	}
+
 	ublock, ok := byID["ublock-origin"]
 	if !ok || !ublock.Enabled || f.ModManager.IsCore("ublock-origin") {
 		t.Fatalf("expected toggleable enabled ublock-origin mod, got %+v", ublock)
@@ -136,7 +144,7 @@ func TestFrameLoadPageEndToEndAndCaching(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Include a tracking param so Data Poisoning rewrites it on the wire.
+	// With clean-links enabled (default), tracking params are stripped cleanly on the wire.
 	page, err := f.LoadPage(ctx, srv.URL+"/?utm_source=adnetwork&keep=1", 1024)
 	if err != nil {
 		t.Fatalf("LoadPage failed: %v", err)
@@ -164,16 +172,31 @@ func TestFrameLoadPageEndToEndAndCaching(t *testing.T) {
 	}
 
 	rawQuery, _ := seenQuery.Load().(string)
-	if strings.Contains(rawQuery, "utm_source=adnetwork") {
-		t.Fatalf("expected utm_source tracking param to be poisoned, got query %q", rawQuery)
+	if strings.Contains(rawQuery, "utm_source") {
+		t.Fatalf("expected clean-links to strip utm_source tracking param, got query %q", rawQuery)
 	}
 	if !strings.Contains(rawQuery, "keep=1") {
 		t.Fatalf("expected non-tracking param keep=1 preserved, got query %q", rawQuery)
 	}
 
+	// With clean-links disabled, core Data Poisoning rewrites tracking params on the wire.
+	if err := f.ModManager.SetEnabled("clean-links", false); err != nil {
+		t.Fatalf("SetEnabled(clean-links, false) failed: %v", err)
+	}
+	if _, err := f.LoadPage(ctx, srv.URL+"/poison-check?utm_source=adnetwork&keep=1", 1024); err != nil {
+		t.Fatalf("LoadPage /poison-check failed: %v", err)
+	}
+	poisonQuery, _ := seenQuery.Load().(string)
+	if strings.Contains(poisonQuery, "utm_source=adnetwork") {
+		t.Fatalf("expected utm_source tracking param to be poisoned, got query %q", poisonQuery)
+	}
+	if !strings.Contains(poisonQuery, "keep=1") {
+		t.Fatalf("expected non-tracking param keep=1 preserved, got query %q", poisonQuery)
+	}
 	if stats := f.NetClient.PoisonStats(); stats.TrackerParamsPoisoned == 0 {
 		t.Fatalf("expected PoisonStats.TrackerParamsPoisoned > 0, got %+v", stats)
 	}
+	_ = f.ModManager.SetEnabled("clean-links", true)
 
 	// Second load of a stable URL should hit the HTTP cache.
 	page1, err := f.LoadPage(ctx, srv.URL+"/cached", 1024)

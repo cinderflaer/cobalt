@@ -1,0 +1,12 @@
+{
+  "id": "clean-links",
+  "name": "Clean Links & Anti-Relay",
+  "version": "1.0.0",
+  "author": "Cobalt",
+  "description": "Unwraps redirect relays and link shims to direct destinations and strips tracking parameters from URLs and page links.",
+  "enabled_by_default": true,
+  "core": false,
+  "permissions": ["engine.net", "engine.dom", "network", "dom"],
+  "matches": ["*://*/*"],
+  "script": "mod.js"
+}

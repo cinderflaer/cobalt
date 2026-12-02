@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -146,6 +147,35 @@ func TestE2EMicrokernelCoreModulesAndBuiltins(t *testing.T) {
 
 	if !f.NetClient.IsPoisoningEnabled() {
 		t.Fatalf("expected core data-poisoning module to keep NetClient poisoning enabled")
+	}
+
+	// Verify all 6 mounted mods: 2 native core modules + 4 built-in mods.
+	if len(byID) != 6 {
+		t.Fatalf("expected 6 mounted mods (2 native core + 4 built-ins), got %d: %+v", len(byID), byID)
+	}
+
+	// clean-links: default ON & toggleable.
+	cleanLinks, ok := byID["clean-links"]
+	if !ok {
+		t.Fatalf("built-in mod %q not registered", "clean-links")
+	}
+	if !cleanLinks.Enabled {
+		t.Fatalf("clean-links expected Enabled == true by default")
+	}
+	if f.ModManager.IsCore("clean-links") {
+		t.Fatalf("clean-links must not be locked as a core module")
+	}
+	if err := f.ModManager.SetEnabled("clean-links", false); err != nil {
+		t.Fatalf("disabling clean-links failed: %v", err)
+	}
+	if listByID()["clean-links"].Enabled {
+		t.Fatalf("clean-links still enabled after SetEnabled(false)")
+	}
+	if err := f.ModManager.SetEnabled("clean-links", true); err != nil {
+		t.Fatalf("re-enabling clean-links failed: %v", err)
+	}
+	if !listByID()["clean-links"].Enabled {
+		t.Fatalf("clean-links still disabled after SetEnabled(true)")
 	}
 
 	// ublock-origin: default ON & toggleable.
@@ -355,11 +385,18 @@ func TestE2EDataPoisoningUBlockAndReaderMode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// 3a. Load page with tracking query params, embedded .ad-banner, external stylesheet, and links.
+	// 3a. Disable clean-links to verify data-poisoning's query-param decoy rewriting end-to-end.
+	if err := f.ModManager.SetEnabled("clean-links", false); err != nil {
+		t.Fatalf("SetEnabled(clean-links, false) failed: %v", err)
+	}
+	// Load page with tracking query params, embedded .ad-banner, external stylesheet, and links.
 	targetURL := srv.URL + "/article?id=7&utm_source=real_campaign&fbclid=real_fb_123"
 	page, err := f.LoadPage(ctx, targetURL, 1280)
 	if err != nil {
 		t.Fatalf("LoadPage failed: %v", err)
+	}
+	if err := f.ModManager.SetEnabled("clean-links", true); err != nil {
+		t.Fatalf("SetEnabled(clean-links, true) failed: %v", err)
 	}
 
 	reqMu.Lock()
@@ -477,6 +514,85 @@ func TestE2EDataPoisoningUBlockAndReaderMode(t *testing.T) {
 	}
 	if !hasReaderBg {
 		t.Errorf("expected cobalt-reader styling (#fafaf7 background) in DisplayList, got background=%+v", readerPage.DisplayList.Background)
+	}
+}
+
+func TestE2ECleanLinksAntiRelayAndDOMRewrite(t *testing.T) {
+	var relayHits atomic.Int32
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relayHits.Add(1)
+		http.Error(w, "relay server should never be contacted", http.StatusTeapot)
+	}))
+	defer relaySrv.Close()
+
+	var destMu sync.Mutex
+	var gotDestPath, gotDestQuery string
+	destSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		destMu.Lock()
+		gotDestPath = r.URL.Path
+		gotDestQuery = r.URL.RawQuery
+		destMu.Unlock()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<head><title>Direct File Release</title></head>
+<body>
+  <main>
+    <h1>Direct Download Ready</h1>
+    <p><a href="https://www.google.com/url?q=https%3A%2F%2Fcdn.example.org%2Fcobalt.tar.gz%3Futm_source%3Dsearch&amp;sa=U">Download Tarball</a></p>
+    <p><a href="https://nam10.safelinks.protection.outlook.com/?url=https%3A%2F%2Fdocs.example.org%2Fnotes%3Fid%3D12%26fbclid%3Dtrack99&amp;data=05">Release Notes</a></p>
+    <p><a href="https://github.com/login/oauth/authorize?client_id=abc&amp;redirect_uri=https%3A%2F%2Fapp.example.org%2Fcb">Sign In</a></p>
+  </main>
+</body>
+</html>`))
+	}))
+	defer destSrv.Close()
+
+	f := newE2EFrame(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Navigate through a file-download relay wrapping a tracked destination URL.
+	directWithTracking := destSrv.URL + "/releases/v1?id=99&utm_source=newsletter&fbclid=fb123"
+	relayedURL := relaySrv.URL + "/download?url=" + url.QueryEscape(directWithTracking)
+
+	page, err := f.LoadPage(ctx, relayedURL, 1280)
+	if err != nil {
+		t.Fatalf("LoadPage through relay failed: %v", err)
+	}
+
+	if hits := relayHits.Load(); hits != 0 {
+		t.Fatalf("expected relay server to receive 0 hits (completely bypassed), got %d", hits)
+	}
+
+	destMu.Lock()
+	p, q := gotDestPath, gotDestQuery
+	destMu.Unlock()
+	if p != "/releases/v1" {
+		t.Errorf("destination path = %q, want %q", p, "/releases/v1")
+	}
+	if q != "id=99" {
+		t.Errorf("destination query = %q, want %q (tracking params must be stripped)", q, "id=99")
+	}
+	if page.Title != "Direct File Release" {
+		t.Errorf("page.Title = %q, want %q", page.Title, "Direct File Release")
+	}
+
+	// Verify DOM <a href> links were unwrapped and cleaned before layout hit-region generation.
+	var hrefs []string
+	for _, hr := range page.DisplayList.HitRegions {
+		if hr.Kind == types.HitLink {
+			hrefs = append(hrefs, hr.Href)
+		}
+	}
+	if !slices.Contains(hrefs, "https://cdn.example.org/cobalt.tar.gz") {
+		t.Errorf("expected unwrapped Google relay link in HitRegions, got %v", hrefs)
+	}
+	if !slices.Contains(hrefs, "https://docs.example.org/notes?id=12") {
+		t.Errorf("expected unwrapped Outlook SafeLink in HitRegions, got %v", hrefs)
+	}
+	if !slices.Contains(hrefs, "https://github.com/login/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fapp.example.org%2Fcb") {
+		t.Errorf("expected OAuth link preserved untouched in HitRegions, got %v", hrefs)
 	}
 }
 

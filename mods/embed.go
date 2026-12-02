@@ -5,5 +5,5 @@ import "embed"
 
 // FS contains the built-in mod directories.
 //
-//go:embed ublock-origin data-poisoning cobalt-reader
+//go:embed ublock-origin data-poisoning clean-links cobalt-reader
 var FS embed.FS

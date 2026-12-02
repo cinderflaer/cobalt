@@ -44,6 +44,7 @@ Scripts run in a goja VM with a 50ms timeout — keep them fast.
 
 | Mod | Default | What it does |
 |---|---|---|
+| `clean-links` | on | **Clean Links & Anti-Relay**: unwraps redirect relays & link shims (Google, Facebook, YouTube, Outlook SafeLinks, Bing, Proofpoint, download relays, up to 5 chained hops) and strips tracking parameters from requests and `<a href>` DOM links |
 | `ublock-origin` | on | uBlock Origin / EasyList compatible filtering (`filters.txt`) |
 | `data-poisoning` | on | Swaps tracking params for decoys, spoofs beacons, poisons tracker cookies; counters in storage |
 | `cobalt-reader` | off | Reader-mode typography; removes `<aside>` and clutter |
