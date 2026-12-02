@@ -39,7 +39,7 @@ cobalt.registerHook("onRequest", function (req) {
       var key = eq === -1 ? parts[i] : parts[i].substring(0, eq);
       if (PARAMS.hasOwnProperty(key)) {
         var d = PARAMS[key];
-        var v = d[counter % d.length];
+        var v = d[counter++ % d.length];
         if (d.length === 1) v += rnd();
         parts[i] = key + "=" + v;
         changed = true;
@@ -48,8 +48,8 @@ cobalt.registerHook("onRequest", function (req) {
     if (changed) {
       bump("poisoned_params");
       req.addPoisonAction("data-poisoning: rewrote tracking params on " + url);
-      req.redirect(url.substring(0, q) + "?" + parts.join("&") + tail);
-      return;
+      url = url.substring(0, q) + "?" + parts.join("&") + tail;
+      req.redirect(url);
     }
   }
   for (var j = 0; j < TRACKER_HOSTS.length; j++) {
