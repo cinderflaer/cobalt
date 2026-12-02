@@ -21,7 +21,6 @@ type entry struct {
 
 type parser struct {
 	s           string
-	b           []byte
 	doc         *dom.Document
 	stack       []entry
 	attrs       []dom.Attr
@@ -33,7 +32,7 @@ func Parse(src []byte) *dom.Document { return ParseString(string(src)) }
 
 // ParseString parses s into a Document.
 func ParseString(s string) *dom.Document {
-	p := &parser{s: s, b: []byte(s), doc: dom.NewDocument(max(32, len(s)/28))}
+	p := &parser{s: s, doc: dom.NewDocument(max(32, len(s)/28))}
 	p.stack = make([]entry, 0, 32)
 	p.attrs = make([]dom.Attr, 0, 16)
 	p.run()
@@ -257,8 +256,8 @@ func (p *parser) startTag(i int) int {
 	if j >= len(s) {
 		return len(s) // truncated tag
 	}
-	nameB := p.b[i+1 : j]
-	tag := dom.LookupTagBytes(nameB)
+	nameStr := s[i+1 : j]
+	tag := dom.LookupTag(nameStr)
 	p.attrs = p.attrs[:0]
 	selfClose := false
 	// attributes
@@ -324,7 +323,7 @@ func (p *parser) startTag(i int) int {
 	}
 	custom := ""
 	if tag == dom.TagUnknown {
-		custom = s[i+1 : i+1+len(nameB)]
+		custom = nameStr
 	}
 	p.open(tag, custom, selfClose)
 	id := p.lastCreated
@@ -479,6 +478,9 @@ func (p *parser) open(tag dom.TagAtom, custom string, selfClose bool) {
 	switch tag {
 	case dom.TagHTML:
 		p.ensureHTML()
+		if len(d.Nodes[d.HTML].Attrs) == 0 && len(p.attrs) > 0 {
+			d.AddAttrsBulk(d.HTML, p.attrs)
+		}
 		return
 	case dom.TagHead:
 		if d.Head != dom.NoNode || d.Body != dom.NoNode {
@@ -565,8 +567,8 @@ func (p *parser) endTag(i int) int {
 	for k < j+end && !isSpace(s[k]) && s[k] != '/' {
 		k++
 	}
-	nameB := p.b[j:k]
-	tag := dom.LookupTagBytes(nameB)
+	nameStr := s[j:k]
+	tag := dom.LookupTag(nameStr)
 	switch tag {
 	case dom.TagHTML, dom.TagBody, dom.TagBr, dom.TagP:
 		if tag == dom.TagP {
@@ -588,7 +590,7 @@ func (p *parser) endTag(i int) int {
 	}
 	for x := len(p.stack) - 1; x >= 0; x-- {
 		e := p.stack[x]
-		if e.tag == tag && (tag != dom.TagUnknown || strings.EqualFold(p.doc.Nodes[e.id].CustomTag, string(nameB))) {
+		if e.tag == tag && (tag != dom.TagUnknown || strings.EqualFold(p.doc.Nodes[e.id].CustomTag, nameStr)) {
 			p.popTo(x)
 			return next
 		}
