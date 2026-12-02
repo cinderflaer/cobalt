@@ -355,7 +355,13 @@ func installLocation(r *pageRuntime) {
 			u.Host = v
 		}
 	})
-	acc("port", func(u *url.URL) string { return u.Port() }, func(u *url.URL, v string) { u.Host = u.Hostname() + ":" + v })
+	acc("port", func(u *url.URL) string { return u.Port() }, func(u *url.URL, v string) {
+		if v == "" {
+			u.Host = u.Hostname()
+		} else {
+			u.Host = u.Hostname() + ":" + v
+		}
+	})
 	acc("pathname", func(u *url.URL) string {
 		if p := u.EscapedPath(); p != "" {
 			return p
