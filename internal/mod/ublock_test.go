@@ -167,7 +167,7 @@ func TestFromContext(t *testing.T) {
 	_ = FilterRequestFromContext(nil)
 }
 
-func TestConcurrent(t *testing.T) {
+func TestFilterEngineConcurrent(t *testing.T) {
 	e := eng("||ads.com^", "/pagead/", "##.x")
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {

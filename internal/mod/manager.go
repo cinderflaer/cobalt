@@ -44,22 +44,25 @@ func WithLogger(fn func(modID, msg string)) Option { return func(m *Manager) { m
 // WithScriptTimeout overrides the per-execution JS timeout.
 func WithScriptTimeout(d time.Duration) Option { return func(m *Manager) { m.timeout = d } }
 
-// loadedMod is one runnable mod (JS, CSS-only, or native).
+// loadedMod is one runnable mod (JS, CSS-only, filter list, or native).
 type loadedMod struct {
-	manifest Manifest
-	path     string
-	globs    []*GlobPattern
-	enabled  atomic.Bool
-	sb       *sandbox
-	native   *NativeMod
-	css      string // static CSS (file or native)
-	hasReq   bool
-	hasResp  bool
-	hasDOM   bool
-	hasDL    bool
-	core     bool
-	hasJS    bool
-	lastErr  atomic.Value // string
+	manifest     Manifest
+	path         string
+	globs        []*GlobPattern
+	enabled      atomic.Bool
+	sb           *sandbox
+	native       *NativeMod
+	filters      *FilterEngine
+	css          string // static CSS (file or native)
+	hasReq       bool
+	hasFilterNet bool
+	hasFilterCSS bool
+	hasResp      bool
+	hasDOM       bool
+	hasDL        bool
+	core         bool
+	hasJS        bool
+	lastErr      atomic.Value // string
 }
 
 func (lm *loadedMod) setErr(err error) {
@@ -78,7 +81,10 @@ func (lm *loadedMod) MatchesURL(url string) bool { return matchAny(lm.globs, url
 
 func (lm *loadedMod) hooks() []string {
 	var h []string
-	if lm.hasReq {
+	if lm.core {
+		h = append(h, PermCore)
+	}
+	if lm.hasReq || lm.hasFilterNet {
 		h = append(h, hookRequest)
 	}
 	if lm.hasResp {
@@ -86,6 +92,12 @@ func (lm *loadedMod) hooks() []string {
 	}
 	if lm.hasDOM {
 		h = append(h, hookDOM)
+	}
+	if lm.hasDL {
+		h = append(h, "onDisplayList")
+	}
+	if lm.native != nil && lm.native.OnUIPage != nil {
+		h = append(h, "onUIPage")
 	}
 	return h
 }
@@ -370,6 +382,22 @@ func (m *Manager) scanFS(root fs.FS, pathPrefix string, found map[string]*loaded
 				lm.hasReq, lm.hasResp, lm.hasDOM = sb.hasHook(hookRequest), sb.hasHook(hookResponse), sb.hasHook(hookDOM)
 			}
 		}
+		if len(mf.Filters) > 0 {
+			fe := NewFilterEngine()
+			for _, fpath := range mf.Filters {
+				fdata, err := fs.ReadFile(sub, fpath)
+				if err != nil {
+					lm.setErr(fmt.Errorf("filter %s: %w", fpath, err))
+					continue
+				}
+				fe.Parse(string(fdata))
+			}
+			if fe.RuleCount() > 0 {
+				lm.filters = fe
+				lm.hasFilterNet = fe.HasNetworkRules() && hasPerm(mf.Permissions, permsNet...)
+				lm.hasFilterCSS = fe.HasCosmeticRules() && hasPerm(mf.Permissions, permsCSS...)
+			}
+		}
 		found[mf.ID] = lm
 	}
 }
@@ -395,7 +423,7 @@ func (m *Manager) ListMods() []types.ModInfo {
 			ID: lm.manifest.ID, Name: lm.manifest.Name, Version: lm.manifest.Version,
 			Description: lm.manifest.Description, Author: lm.manifest.Author, Path: lm.path,
 			Enabled: lm.enabled.Load() || lm.core, Matches: append([]string(nil), lm.manifest.Matches...),
-			HasJS: lm.hasJS, HasCSS: lm.css != "" || lm.manifest.Style != "", Hooks: lm.hooks(), LastError: lm.errString(),
+			HasJS: lm.hasJS, HasCSS: lm.css != "" || lm.manifest.Style != "" || lm.hasFilterCSS, Hooks: lm.hooks(), LastError: lm.errString(),
 		})
 	}
 	return out
@@ -442,7 +470,7 @@ func (m *Manager) runHooks(kind string, ctx *types.ModHookContext, stopOnCancel 
 		var registered bool
 		switch kind {
 		case hookRequest:
-			registered = lm.hasReq
+			registered = lm.hasReq || lm.hasFilterNet
 		case hookResponse:
 			registered = lm.hasResp
 		default:
@@ -451,10 +479,34 @@ func (m *Manager) runHooks(kind string, ctx *types.ModHookContext, stopOnCancel 
 		if !registered || !lm.MatchesURL(ctx.URL) {
 			continue
 		}
+		if kind == hookRequest && lm.hasFilterNet && lm.filters != nil {
+			match := lm.filters.MatchRequest(FilterRequestFromContext(ctx))
+			if match.Blocked {
+				ctx.Cancel = true
+				if ctx.Metadata == nil {
+					ctx.Metadata = map[string]string{}
+				}
+				ctx.Metadata["ublock_blocked"] = "true"
+				ctx.Metadata["ublock_rule"] = match.Rule
+				ctx.Metadata["blocked_by"] = lm.manifest.ID
+				action := lm.manifest.ID + ": blocked by " + match.Rule
+				if prev := ctx.Metadata["poison_actions"]; prev != "" {
+					ctx.Metadata["poison_actions"] = prev + "; " + action
+				} else {
+					ctx.Metadata["poison_actions"] = action
+				}
+				if stopOnCancel {
+					return nil
+				}
+			}
+		}
 		var err error
+		if kind == hookRequest && !lm.hasReq {
+			continue
+		}
 		if lm.native != nil {
 			err = runNative(lm.native, kind, ctx)
-		} else {
+		} else if lm.sb != nil {
 			err = lm.sb.run(kind, ctx)
 		}
 		if err != nil {
@@ -510,6 +562,11 @@ func (m *Manager) CollectInjectedCSS(pageURL string) []string {
 		}
 		if lm.css != "" && hasPerm(lm.manifest.Permissions, permsCSS...) {
 			out = append(out, lm.css)
+		}
+		if lm.hasFilterCSS && lm.filters != nil {
+			if c := lm.filters.CosmeticCSS(pageURL); c != "" {
+				out = append(out, c)
+			}
 		}
 		if lm.sb != nil {
 			out = append(out, lm.sb.dynamicCSS()...)

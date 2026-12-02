@@ -138,8 +138,8 @@ func TestOnToggleAndCore(t *testing.T) {
 	if c.Method != "C" {
 		t.Fatal("core hook")
 	}
-	// core grants all capabilities even with narrow perms
-	if h := find(t, m, "core1").Hooks; len(h) != 2 {
+	// core grants all capabilities even with narrow perms, and tags ModInfo.Hooks with "core"
+	if h := find(t, m, "core1").Hooks; len(h) != 3 || h[0] != PermCore {
 		t.Fatalf("%v", h)
 	}
 }
