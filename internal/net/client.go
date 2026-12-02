@@ -51,8 +51,10 @@ type ClientOption func(*clientOptions)
 func WithTransport(rt http.RoundTripper) ClientOption { return func(o *clientOptions) { o.rt = rt } }
 func WithTLSRootCAs(p *x509.CertPool) ClientOption    { return func(o *clientOptions) { o.rootCAs = p } }
 func WithPoisoner(p Poisoner) ClientOption            { return func(o *clientOptions) { o.poisoner = p } }
-func WithPoisonEngine(e *poison.Engine) ClientOption  { return func(o *clientOptions) { o.poisoner = e } }
-func WithDisableBackgroundDecoys() ClientOption       { return func(o *clientOptions) { o.noDecoys = true } }
+func WithPoisonEngine(e *poison.Engine) ClientOption {
+	return func(o *clientOptions) { o.poisoner = e }
+}
+func WithDisableBackgroundDecoys() ClientOption { return func(o *clientOptions) { o.noDecoys = true } }
 
 // NewClient builds a Client from cfg (nil → defaults).
 func NewClient(cfg *config.Config, opts ...ClientOption) *Client {
@@ -167,9 +169,13 @@ func (c *Client) Fetch(ctx context.Context, req *types.FetchRequest) (*types.Fet
 		poisoned = true
 		actions = append(actions, "referer_normalized")
 	}
-	cacheable := c.cache != nil && (method == http.MethodGet || method == http.MethodHead)
+	cacheable := c.cache != nil && (method == http.MethodGet || method == http.MethodHead) && !hasCredentialHeaders(req.Headers)
+	// The cache is partitioned by top-level site so one site cannot probe or
+	// poison entries belonging to another.
+	cachePart := cachePartition(req, target, referer)
+	cacheTarget := cachePart + "|" + target
 	if cacheable && !req.BypassCache {
-		if r, ok := c.cache.Get(method, target); ok {
+		if r, ok := c.cache.Get(method, cacheTarget); ok {
 			r.FromCache, r.Poisoned, r.PoisonActions = true, poisoned, actions
 			r.TotalMs = ms(time.Since(start))
 			return r, nil
@@ -197,6 +203,8 @@ func (c *Client) Fetch(ctx context.Context, req *types.FetchRequest) (*types.Fet
 	}
 
 	curURL, curMethod, body := target, method, req.Body
+	origin := originOf(target)
+	crossed := false
 	var resp *http.Response
 	var ttfb time.Duration
 	for hop := 0; ; hop++ {
@@ -224,6 +232,13 @@ func (c *Client) Fetch(ctx context.Context, req *types.FetchRequest) (*types.Fet
 		}
 		if len(body) > 0 && req.ContentType != "" {
 			hr.Header.Set("Content-Type", req.ContentType)
+		}
+		if hop > 0 && originOf(curURL) != origin {
+			crossed = true
+		}
+		if crossed {
+			// Never forward caller-supplied credentials to a different origin.
+			stripCredentialHeaders(hr.Header)
 		}
 		if hr.Header.Get("Cookie") == "" {
 			if cs := c.jar.Cookies(topURL, u); len(cs) > 0 {
@@ -308,7 +323,7 @@ func (c *Client) Fetch(ctx context.Context, req *types.FetchRequest) (*types.Fet
 		Poisoned: poisoned, PoisonActions: actions,
 	}
 	if cacheable {
-		c.cache.Put(method, target, out)
+		c.cache.Put(method, cacheTarget, out)
 	}
 	out.TotalMs = ms(time.Since(start))
 	return out, nil
@@ -372,4 +387,51 @@ func (c *Client) PreFetchSubresources(ctx context.Context, htmlBytes []byte, bas
 		}
 	}
 	return ok
+}
+
+// credentialHeaders must never be replayed across origins on redirects.
+var credentialHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie", "Cookie2", "Www-Authenticate"}
+
+func stripCredentialHeaders(h http.Header) {
+	for _, k := range credentialHeaders {
+		h.Del(k)
+	}
+}
+
+func hasCredentialHeaders(h http.Header) bool {
+	for _, k := range credentialHeaders {
+		if len(h.Values(k)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// originOf returns scheme://host:port (default ports normalised) of raw.
+func originOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Hostname()) + ":" + port
+}
+
+// cachePartition returns the top-level-site partition key for a request.
+func cachePartition(req *types.FetchRequest, target, referer string) string {
+	raw := target
+	if req.IsSubresource && referer != "" {
+		raw = referer
+	}
+	if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+		return SiteKey(u)
+	}
+	return ""
 }

@@ -97,7 +97,7 @@ func (j *PartitionedJar) SetCookies(top, u *url.URL, cookies []*http.Cookie) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	for _, c := range cookies {
-		if c == nil || c.Name == "" {
+		if c == nil || c.Name == "" || len(c.Name)+len(c.Value) > maxCookieBytes || len(c.Domain) > 255 || len(c.Path) > 1024 {
 			continue
 		}
 		if c.Secure && u.Scheme != "https" && !isLoopbackHost(host) {
@@ -157,6 +157,55 @@ func (j *PartitionedJar) SetCookies(top, u *url.URL, cookies []*http.Cookie) {
 			e.created = old.created
 		}
 		byHost[chost][key] = e
+		j.enforceLimitsLocked(byHost[chost])
+	}
+	j.enforceTotalLocked()
+}
+
+// Cookie jar limits (browser-like) so hostile sites cannot grow the jar unboundedly.
+const (
+	maxCookieBytes    = 4096
+	maxCookiesPerSite = 180
+	maxCookiesTotal   = 8192
+)
+
+// enforceLimitsLocked evicts the oldest cookies of one cookie host above the per-site cap.
+func (j *PartitionedJar) enforceLimitsLocked(m map[string]*cookieEntry) {
+	for len(m) > maxCookiesPerSite {
+		var ok string
+		var ot time.Time
+		first := true
+		for k, e := range m {
+			if first || e.created.Before(ot) {
+				ok, ot, first = k, e.created, false
+			}
+		}
+		delete(m, ok)
+	}
+}
+
+// enforceTotalLocked evicts the globally oldest cookies above the jar-wide cap.
+func (j *PartitionedJar) enforceTotalLocked() {
+	total := 0
+	for _, byHost := range j.data {
+		for _, m := range byHost {
+			total += len(m)
+		}
+	}
+	for ; total > maxCookiesTotal; total-- {
+		var op, oh, ok string
+		var ot time.Time
+		first := true
+		for p, byHost := range j.data {
+			for h, m := range byHost {
+				for k, e := range m {
+					if first || e.created.Before(ot) {
+						op, oh, ok, ot, first = p, h, k, e.created, false
+					}
+				}
+			}
+		}
+		delete(j.data[op][oh], ok)
 	}
 }
 

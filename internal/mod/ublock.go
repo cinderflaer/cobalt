@@ -218,6 +218,12 @@ func (e *FilterEngine) Parse(text string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, line := range strings.Split(text, "\n") {
+		if e.count >= maxFilterRules {
+			break
+		}
+		if len(line) > maxFilterLineLen {
+			continue
+		}
 		line = strings.TrimSpace(line)
 		if line == "" || line[0] == '!' || (line[0] == '[' && strings.HasSuffix(line, "]")) {
 			continue
@@ -229,6 +235,13 @@ func (e *FilterEngine) Parse(text string) {
 	}
 	e.rebuildGenericCSS()
 }
+
+// Filter list limits (hostile lists must not exhaust memory or CPU).
+const (
+	maxFilterRules   = 500000
+	maxFilterLineLen = 4096
+	maxPatternSegs   = 32
+)
 
 func splitDomains(s, sep string) (inc, exc []string) {
 	for _, d := range strings.Split(s, sep) {
@@ -276,8 +289,8 @@ func (e *FilterEngine) parseCosmetic(line string) bool {
 	}
 	if strings.HasPrefix(sel, "+js(") || strings.Contains(sel, ":xpath(") || strings.Contains(sel, ":matches-") ||
 		strings.Contains(sel, ":has-text(") || strings.Contains(sel, ":style(") || strings.Contains(sel, ":remove(") ||
-		strings.Contains(sel, "{") {
-		return true
+		strings.ContainsAny(sel, "{}<\\") || strings.Contains(sel, "/*") || strings.Contains(sel, "@") {
+		return true // could break out of the generated CSS rule
 	}
 	inc, exc := splitDomains(domPart, ",")
 	e.count++
@@ -447,6 +460,9 @@ func (e *FilterEngine) parseNetwork(line string) {
 		return
 	}
 	r.segs = strings.Split(body, "*")
+	if len(r.segs) > maxPatternSegs {
+		return
+	}
 
 	idx := &e.block
 	switch {
@@ -622,22 +638,28 @@ func matchSeg(seg, s string, p int) (int, bool) {
 	return p, true
 }
 
+// matchFrom matches wildcard-separated segments greedily (leftmost match per
+// segment is always optimal), so cost is O(len(segs) * len(s)) rather than
+// the exponential/polynomial blowup of full backtracking.
 func matchFrom(segs []string, i int, s string, pos int, anchored, right bool) bool {
-	if i == len(segs) {
-		return true
-	}
-	last := i == len(segs)-1
-	for p := pos; p <= len(s); p++ {
-		if end, ok := matchSeg(segs[i], s, p); ok && (!last || !right || end == len(s)) {
-			if matchFrom(segs, i+1, s, end, false, right) {
-				return true
+	for ; i < len(segs); i++ {
+		last := i == len(segs)-1
+		found := false
+		for p := pos; p <= len(s); p++ {
+			if end, ok := matchSeg(segs[i], s, p); ok && (!last || !right || end == len(s)) {
+				pos, found = end, true
+				break
+			}
+			if anchored {
+				break
 			}
 		}
-		if anchored {
-			break
+		if !found {
+			return false
 		}
+		anchored = false
 	}
-	return false
+	return true
 }
 
 func (r *netRule) matchPattern(c *reqCtx, start int) bool {

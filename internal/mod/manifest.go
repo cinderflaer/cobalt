@@ -86,6 +86,24 @@ var (
 	permsPage = []string{"ui", "engine.ui"}
 )
 
+// stripCorePerm removes the "core" permission. A non-empty list that becomes
+// empty is replaced by an inert marker, since an empty list grants everything.
+func stripCorePerm(perms []string) []string {
+	if len(perms) == 0 {
+		return perms
+	}
+	out := make([]string, 0, len(perms))
+	for _, p := range perms {
+		if p != PermCore {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, "none")
+	}
+	return out
+}
+
 func addCorePerm(perms []string) []string {
 	for _, p := range perms {
 		if p == PermCore {

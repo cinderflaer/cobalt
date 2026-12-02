@@ -206,7 +206,11 @@ func (m *Manager) Reload() error {
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 			continue
 		}
-		m.scanFS(os.DirFS(dir), dir+string(os.PathSeparator), found)
+		root, err := newConfinedFS(dir)
+		if err != nil {
+			continue
+		}
+		m.scanFS(root, dir+string(os.PathSeparator), found)
 	}
 
 	m.mu.Lock()
@@ -337,6 +341,7 @@ func (m *Manager) scanFS(root fs.FS, pathPrefix string, found map[string]*loaded
 	if err != nil {
 		return
 	}
+	trusted := strings.HasPrefix(pathPrefix, "builtin:")
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -345,7 +350,7 @@ func (m *Manager) scanFS(root fs.FS, pathPrefix string, found map[string]*loaded
 		if err != nil {
 			continue
 		}
-		data, err := fs.ReadFile(sub, "manifest.json")
+		data, err := readModFile(sub, "manifest.json", maxManifestBytes)
 		if err != nil {
 			continue
 		}
@@ -358,13 +363,23 @@ func (m *Manager) scanFS(root fs.FS, pathPrefix string, found map[string]*loaded
 			m.logf(e.Name(), err.Error())
 			continue
 		}
+		if !trusted {
+			// Untrusted (disk) mods can never be core/locked-on, never carry the
+			// all-powerful "core" permission, and can never shadow a core mod.
+			mf.Core = false
+			mf.Permissions = stripCorePerm(mf.Permissions)
+			if prev := found[mf.ID]; prev != nil && prev.core {
+				m.logf(mf.ID, "refusing to shadow core module")
+				continue
+			}
+		}
 		mf.DetectFiles(sub)
 		if mf.Core {
 			mf.Permissions = addCorePerm(mf.Permissions)
 		}
 		lm := &loadedMod{manifest: mf, path: pathPrefix + e.Name(), globs: compileMatches(mf.Matches), core: mf.Core}
 		if mf.Style != "" {
-			if css, err := fs.ReadFile(sub, mf.Style); err == nil {
+			if css, err := readModFile(sub, mf.Style, maxStyleBytes); err == nil {
 				lm.css = string(css)
 			} else {
 				lm.setErr(fmt.Errorf("style: %w", err))
@@ -372,7 +387,7 @@ func (m *Manager) scanFS(root fs.FS, pathPrefix string, found map[string]*loaded
 		}
 		if mf.Script != "" {
 			lm.hasJS = true
-			src, err := fs.ReadFile(sub, mf.Script)
+			src, err := readModFile(sub, mf.Script, maxScriptBytes)
 			if err != nil {
 				lm.setErr(fmt.Errorf("script: %w", err))
 			} else if sb, err := newSandbox(mf.ID, string(src), mf.Permissions, m.timeout, m.logger); err != nil {
@@ -385,7 +400,7 @@ func (m *Manager) scanFS(root fs.FS, pathPrefix string, found map[string]*loaded
 		if len(mf.Filters) > 0 {
 			fe := NewFilterEngine()
 			for _, fpath := range mf.Filters {
-				fdata, err := fs.ReadFile(sub, fpath)
+				fdata, err := readModFile(sub, fpath, maxFilterBytes)
 				if err != nil {
 					lm.setErr(fmt.Errorf("filter %s: %w", fpath, err))
 					continue

@@ -16,6 +16,9 @@ type Subresource struct {
 
 // PreScanSubresources tokenizes HTML and returns de-duplicated, absolute
 // stylesheet/image subresources in document order.
+// MaxPrescanSubresources bounds how many subresources one document can queue.
+const MaxPrescanSubresources = 512
+
 func PreScanSubresources(htmlBytes []byte, baseURL string) []Subresource {
 	base, _ := url.Parse(baseURL)
 	type raw struct {
@@ -25,6 +28,7 @@ func PreScanSubresources(htmlBytes []byte, baseURL string) []Subresource {
 	var found []raw
 	baseSeen := false
 	z := html.NewTokenizer(bytes.NewReader(htmlBytes))
+loop:
 	for {
 		tt := z.Next()
 		if tt == html.ErrorToken {
@@ -97,6 +101,9 @@ func PreScanSubresources(htmlBytes []byte, baseURL string) []Subresource {
 			if src != "" {
 				found = append(found, raw{src, ResourceImage})
 			}
+			if len(found) >= 8*MaxPrescanSubresources {
+				break loop
+			}
 		}
 	}
 	seen := map[string]bool{}
@@ -121,6 +128,9 @@ func PreScanSubresources(htmlBytes []byte, baseURL string) []Subresource {
 		s := u.String()
 		if seen[s] {
 			continue
+		}
+		if len(out) >= MaxPrescanSubresources {
+			break
 		}
 		seen[s] = true
 		out = append(out, Subresource{URL: s, Kind: f.k})

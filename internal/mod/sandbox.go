@@ -22,6 +22,18 @@ const (
 	hookDOM      = "onDOM"
 )
 
+// Resource limits for a single mod sandbox.
+const (
+	maxCallStack     = 512
+	maxStorageKeys   = 1024
+	maxStorageKeyLen = 256
+	maxStorageValLen = 64 << 10
+	maxStorageBytes  = 1 << 20
+	maxDynamicCSS    = 256
+	maxCSSBytes      = 1 << 20
+	maxHookTextBytes = 64 << 20 // cap on html/css/body a hook may hand back
+)
+
 var titleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 // sandbox is one mod's isolated goja runtime.
@@ -35,8 +47,10 @@ type sandbox struct {
 	vm    *goja.Runtime
 	hooks map[string]goja.Callable
 
-	storeMu sync.Mutex
-	storage map[string]string
+	storeMu    sync.Mutex
+	storage    map[string]string
+	storeBytes int
+	cssBytes   int
 
 	cssMu sync.Mutex
 	css   []string
@@ -54,6 +68,7 @@ func newSandbox(modID, src string, perms []string, timeout time.Duration, logger
 		modID: modID, perms: perms, timeout: timeout, logger: logger,
 		vm: goja.New(), hooks: map[string]goja.Callable{}, storage: map[string]string{},
 	}
+	sb.vm.SetMaxCallStackSize(maxCallStack)
 	sb.installAPI()
 	if _, err := sb.exec(func() (goja.Value, error) { return sb.vm.RunProgram(prog) }); err != nil {
 		return nil, fmt.Errorf("run: %w", err)
@@ -129,17 +144,21 @@ func (sb *sandbox) log(args ...any) {
 }
 
 func (sb *sandbox) addCSS(css string) {
-	if css == "" {
+	if css == "" || len(css) > maxCSSBytes {
 		return
 	}
 	sb.cssMu.Lock()
 	defer sb.cssMu.Unlock()
+	if len(sb.css) >= maxDynamicCSS || sb.cssBytes+len(css) > maxCSSBytes {
+		return
+	}
 	for _, c := range sb.css {
 		if c == css {
 			return
 		}
 	}
 	sb.css = append(sb.css, css)
+	sb.cssBytes += len(css)
 }
 
 func (sb *sandbox) dynamicCSS() []string {
@@ -170,13 +189,32 @@ func (sb *sandbox) installAPI() {
 		return goja.Null()
 	})
 	_ = st.Set("set", func(key string, val goja.Value) {
+		v := val.String()
+		if len(key) > maxStorageKeyLen || len(v) > maxStorageValLen {
+			panic(vm.NewTypeError("cobalt.storage: key or value too large"))
+		}
 		sb.storeMu.Lock()
-		sb.storage[key] = val.String()
-		sb.storeMu.Unlock()
+		defer sb.storeMu.Unlock()
+		old, exists := sb.storage[key]
+		delta := len(v) - len(old)
+		if !exists {
+			delta += len(key)
+			if len(sb.storage) >= maxStorageKeys {
+				panic(vm.NewTypeError("cobalt.storage: too many keys"))
+			}
+		}
+		if sb.storeBytes+delta > maxStorageBytes {
+			panic(vm.NewTypeError("cobalt.storage: quota exceeded"))
+		}
+		sb.storage[key] = v
+		sb.storeBytes += delta
 	})
 	_ = st.Set("delete", func(key string) {
 		sb.storeMu.Lock()
-		delete(sb.storage, key)
+		if old, ok := sb.storage[key]; ok {
+			sb.storeBytes -= len(old) + len(key)
+			delete(sb.storage, key)
+		}
 		sb.storeMu.Unlock()
 	})
 	_ = c.Set("storage", st)
@@ -219,8 +257,10 @@ func (sb *sandbox) run(name string, ctx *types.ModHookContext) error {
 	obj := vm.NewObject()
 	var injected []string
 	cssAllowed := sb.canCSS()
+	injectedBytes := 0
 	inject := func(css string) {
-		if cssAllowed && css != "" {
+		if cssAllowed && css != "" && len(injected) < maxDynamicCSS && injectedBytes+len(css) <= maxCSSBytes {
+			injectedBytes += len(css)
 			injected = append(injected, css)
 		}
 	}
@@ -311,7 +351,14 @@ func (sb *sandbox) run(name string, ctx *types.ModHookContext) error {
 		return err
 	}
 
-	// Sync back.
+	// Sync back (bounded: a hook must not hand the engine unbounded text).
+	for _, k := range []string{"html", "css", "body"} {
+		if v := obj.Get(k); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+			if len(v.String()) > maxHookTextBytes {
+				return fmt.Errorf("hook result %q exceeds %d bytes", k, maxHookTextBytes)
+			}
+		}
+	}
 	ctx.URL = obj.Get("url").String()
 	ctx.Cancel = obj.Get("cancel").ToBoolean()
 	ctx.Metadata = objToMap(vm, obj.Get("metadata"), ctx.Metadata)
