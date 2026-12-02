@@ -5,7 +5,7 @@
   "author": "Cobalt",
   "description": "uBlock Origin / EasyList compatible network and cosmetic filtering.",
   "enabled_by_default": true,
-  "permissions": ["network", "css", "dom"],
+  "permissions": ["engine.net", "engine.css", "engine.dom", "network", "css", "dom"],
   "matches": ["*://*/*"],
   "filters": ["filters.txt"],
   "script": "mod.js",

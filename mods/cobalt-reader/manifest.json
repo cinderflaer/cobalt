@@ -5,7 +5,7 @@
   "author": "Cobalt",
   "description": "Calm, readable reader-mode typography and clutter removal.",
   "enabled_by_default": false,
-  "permissions": ["css", "dom", "ui"],
+  "permissions": ["engine.css", "engine.dom", "engine.ui", "css", "dom", "ui"],
   "matches": ["*://*/*"],
   "script": "mod.js",
   "style": "mod.css"
