@@ -38,7 +38,8 @@ var (
 	ColorDivider       = color.NRGBA{R: 0x48, G: 0x58, B: 0x6C, A: 0xFF} // #48586C (1px hairline)
 	ColorBorderSoft    = color.NRGBA{R: 0x4A, G: 0x5B, B: 0x70, A: 0xB8} // translucent glass card rim
 	ColorActivePill    = color.NRGBA{R: 0x3D, G: 0x4C, B: 0x5F, A: 0xFF} // #3D4C5F frosted active tab pill
-	ColorHoverTint     = color.NRGBA{R: 0x37, G: 0x46, B: 0x58, A: 0xCC} // soft frosted hover tint
+	ColorHoverTint     = color.NRGBA{R: 0x44, G: 0x55, B: 0x6A, A: 0xE6} // #44556A brighter frosted hover highlight
+	ColorHoverBright   = color.NRGBA{R: 0x4F, G: 0x63, B: 0x7B, A: 0xF0} // #4F637B crisp bright frosted pill hover
 	ColorTileBg        = color.NRGBA{R: 0x36, G: 0x44, B: 0x55, A: 0xEE} // uniform frosted quick-tile fill
 
 	// Cobalt blue & cyan accents.
@@ -49,6 +50,7 @@ var (
 	ColorCyanSoft     = color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0x28}
 
 	// Text hierarchy.
+	ColorIconBright    = color.NRGBA{R: 0xF0, G: 0xF6, B: 0xFC, A: 0xFF} // #F0F6FC crisp bright hover icon
 	ColorTextPrimary   = color.NRGBA{R: 0xEC, G: 0xF2, B: 0xF8, A: 0xFF} // #ECF2F8
 	ColorWordmark      = color.NRGBA{R: 0xDE, G: 0xE8, B: 0xF4, A: 0xFF} // #DEE8F4 serene cool white
 	ColorTextSecondary = color.NRGBA{R: 0xB4, G: 0xC3, B: 0xD6, A: 0xFF} // #B4C3D6

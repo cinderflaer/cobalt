@@ -7,12 +7,9 @@ import (
 	"image/color"
 
 	"gioui.org/font"
-	"gioui.org/io/event"
 	"gioui.org/io/key"
-	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
-	"gioui.org/op/clip"
 	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
@@ -49,11 +46,9 @@ type SidebarWidget struct {
 	tabClicks                 []widget.Clickable
 	tabPins                   []widget.Clickable
 	tabCloses                 []widget.Clickable
-	newTab                    widget.Clickable
-	poison, mods, about       widget.Clickable
-	footerTag                 int
-	footerZoneHover           bool
-	collapsed                 widget.Clickable
+	newTab              widget.Clickable
+	poison, mods, about widget.Clickable
+	collapsed           widget.Clickable
 }
 
 // NewSidebarWidget constructs a sidebar widget backed by imgCache for website favicons.
@@ -101,13 +96,15 @@ func label(gtx layout.Context, th *UITheme, sz float32, col color.NRGBA, txt str
 func iconButton(gtx layout.Context, c *widget.Clickable, kind IconKind, sizeDp int, col color.NRGBA) layout.Dimensions {
 	return c.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		side := dp(gtx, 26)
-		if c.Hovered() {
-			FillRRect(gtx.Ops, image.Rect(0, 0, side, side), dp(gtx, 6), ColorHoverTint)
+		drawCol := col
+		if c.Hovered() && col.A >= 0x80 {
+			FillRRect(gtx.Ops, image.Rect(0, 0, side, side), dp(gtx, 6), ColorHoverBright)
+			drawCol = ColorIconBright
 		}
 		icp := dp(gtx, sizeDp)
 		off := (side - icp) / 2
 		defer op.Offset(image.Pt(off, off)).Push(gtx.Ops).Pop()
-		DrawIcon(gtx.Ops, kind, icp, col)
+		DrawIcon(gtx.Ops, kind, icp, drawCol)
 		return layout.Dimensions{Size: image.Pt(side, side)}
 	})
 }
@@ -120,15 +117,17 @@ func (s *SidebarWidget) LayoutCollapsedToggle(gtx layout.Context, th *UITheme, c
 	side := dp(gtx, 32)
 	return s.collapsed.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		bg := ColorTileBg
+		iconCol := ColorTextSecondary
 		if s.collapsed.Hovered() {
-			bg = ColorHoverTint
+			bg = ColorHoverBright
+			iconCol = ColorIconBright
 		}
 		r := image.Rect(0, 0, side, side)
 		FillRRect(gtx.Ops, r, dp(gtx, 8), bg)
 		StrokeRRect(gtx.Ops, r, dp(gtx, 8), 1, ColorBorderSoft)
 		icp := dp(gtx, 16)
 		defer op.Offset(image.Pt((side-icp)/2, (side-icp)/2)).Push(gtx.Ops).Pop()
-		DrawIcon(gtx.Ops, IconSidebar, icp, ColorTextSecondary)
+		DrawIcon(gtx.Ops, IconSidebar, icp, iconCol)
 		return layout.Dimensions{Size: image.Pt(side, side)}
 	})
 }
@@ -160,6 +159,15 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 	}
 	if s.newTab.Clicked(gtx) {
 		fire(cb.OnNewTab)
+	}
+	if s.poison.Clicked(gtx) {
+		fire(cb.OnTogglePoisonDrawer)
+	}
+	if s.mods.Clicked(gtx) {
+		fire(cb.OnToggleModsDrawer)
+	}
+	if s.about.Clicked(gtx) {
+		fire(cb.OnOpenAbout)
 	}
 	for len(s.tiles) < len(state.Tabs) {
 		s.tiles = append(s.tiles, widget.Clickable{})
@@ -212,36 +220,13 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 	pinnedIdx := state.PinnedTabIndices()
 	unpinnedIdx := state.UnpinnedTabIndices()
 
-	// Footer hover zone events (strictly hidden unless pointer enters the bottom reveal zone or a drawer is open).
-	footerH := dp(gtx, 120)
-	for {
-		ev, ok := gtx.Event(pointer.Filter{Target: &s.footerTag, Kinds: pointer.Enter | pointer.Leave | pointer.Move})
-		if !ok {
-			break
-		}
-		if pe, ok := ev.(pointer.Event); ok {
-			switch pe.Kind {
-			case pointer.Enter, pointer.Move:
-				s.footerZoneHover = true
-			case pointer.Leave, pointer.Cancel:
-				s.footerZoneHover = false
-			}
-		}
-	}
-	state.SetFooterHover(s.footerZoneHover || s.poison.Hovered() || s.mods.Hovered() || s.about.Hovered())
-	{
-		area := clip.Rect(image.Rect(0, h-footerH, w, h)).Push(gtx.Ops)
-		event.Op(gtx.Ops, &s.footerTag)
-		area.Pop()
-	}
-
+	// Compact, always-accessible bottom icon dock (Zen/Arc style, never vanishes on click).
+	footerH := dp(gtx, 34)
 	inset := layout.Inset{Left: unit.Dp(12), Right: unit.Dp(10), Top: unit.Dp(10), Bottom: unit.Dp(10)}
-
-	showFooter := state.ShouldShowFooter()
 	sp := func(v int) layout.Spacer { return layout.Spacer{Height: unit.Dp(v)} }
 
 	inset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		children := make([]layout.FlexChild, 0, 8)
+		children := make([]layout.FlexChild, 0, 9)
 		children = append(children,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return s.topRow(gtx, th, tab) }),
 			layout.Rigid(sp(10).Layout),
@@ -256,12 +241,10 @@ func (s *SidebarWidget) Layout(gtx layout.Context, th *UITheme, state *BrowserSt
 		}
 		children = append(children,
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return s.tabs(gtx, th, state, unpinnedIdx) }),
+			layout.Rigid(sp(6).Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				gtx.Constraints.Min.Y = footerH
 				gtx.Constraints.Max.Y = footerH
-				if !showFooter {
-					return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, footerH)}
-				}
 				return s.footer(gtx, th, state, poisonStats, mods, cb)
 			}),
 		)
@@ -411,8 +394,9 @@ func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState, pinned
 	}
 	tl := dp(gtx, TileHeightDp)
 	rad := dp(gtx, 7)
-	unpinSide := dp(gtx, 16)
+	unpinSide := dp(gtx, 20)
 	unpinPad := dp(gtx, 2)
+	unpinRad := dp(gtx, 6)
 	for i, tabIdx := range pinnedIdx {
 		row, colI := i/3, i%3
 		x := colI * (tw + gap)
@@ -436,10 +420,14 @@ func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState, pinned
 			strokeW := float32(1)
 			if active {
 				bg = ColorActivePill
+				if hov {
+					bg = ColorHoverBright
+				}
 				borderCol = ColorAccentBright
 				strokeW = 1.5
 			} else if hov {
-				bg = ColorHoverTint
+				bg = ColorHoverBright
+				borderCol = WithAlpha(ColorOmniboxBorder, 0xCC)
 			}
 			FillRRect(gtx.Ops, r, rad, bg)
 			StrokeRRect(gtx.Ops, r, rad, strokeW, borderCol)
@@ -456,25 +444,33 @@ func (s *SidebarWidget) tileGrid(gtx layout.Context, state *BrowserState, pinned
 
 			icp := dp(gtx, 18)
 			o := op.Offset(image.Pt((tileW-icp)/2, (tl-icp)/2)).Push(gtx.Ops)
-			DrawIcon(gtx.Ops, IconGlobe, icp, ColorTextSecondary)
+			iconCol := ColorTextSecondary
+			if hov || active {
+				iconCol = ColorIconBright
+			}
+			DrawIcon(gtx.Ops, IconGlobe, icp, iconCol)
 			o.Pop()
 			return layout.Dimensions{Size: r.Size()}
 		})
 
-		// Subtle hover unpin badge in top-right corner of the tile.
+		// Comfortable 20x20dp rounded unpin pill in top-right corner, laid out AFTER s.tiles so it is topmost.
 		ug := gtx
 		ug.Constraints = layout.Exact(image.Pt(unpinSide, unpinSide))
 		uo := op.Offset(image.Pt(tileW-unpinSide-unpinPad, unpinPad)).Push(gtx.Ops)
 		s.tileUnpins[tabIdx].Layout(ug, func(gtx layout.Context) layout.Dimensions {
 			if hov {
-				badgeCol := WithAlpha(ColorSurfaceDeep, 0xD8)
-				iconCol := ColorTextSecondary
+				badgeCol := WithAlpha(ColorSurfaceDeep, 0xCC)
+				badgeBorder := ColorBorderSoft
+				iconCol := WithAlpha(ColorTextPrimary, 0xD8)
 				if s.tileUnpins[tabIdx].Hovered() {
-					badgeCol = WithAlpha(ColorWindowBg, 0xF2)
-					iconCol = ColorTextPrimary
+					badgeCol = ColorHoverBright
+					badgeBorder = WithAlpha(ColorOmniboxBorder, 0xE8)
+					iconCol = ColorIconBright
 				}
-				FillRRect(gtx.Ops, image.Rect(0, 0, unpinSide, unpinSide), unpinSide/2, badgeCol)
-				icp := dp(gtx, 9)
+				pr := image.Rect(0, 0, unpinSide, unpinSide)
+				FillRRect(gtx.Ops, pr, unpinRad, badgeCol)
+				StrokeRRect(gtx.Ops, pr, unpinRad, 1, badgeBorder)
+				icp := dp(gtx, 11)
 				o := op.Offset(image.Pt((unpinSide-icp)/2, (unpinSide-icp)/2)).Push(gtx.Ops)
 				DrawIcon(gtx.Ops, IconClose, icp, iconCol)
 				o.Pop()
@@ -501,8 +497,12 @@ func (s *SidebarWidget) tabs(gtx layout.Context, th *UITheme, state *BrowserStat
 			w := gtx.Constraints.Max.X
 			gtx.Constraints = layout.Exact(image.Pt(w, rowH))
 			return s.newTab.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				icCol := ColorTextSecondary
+				txtCol := ColorTextSecondary
 				if s.newTab.Hovered() {
 					FillRRect(gtx.Ops, image.Rect(0, 0, w, rowH), dp(gtx, 8), ColorHoverTint)
+					icCol = ColorIconBright
+					txtCol = ColorTextPrimary
 				}
 				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -513,13 +513,13 @@ func (s *SidebarWidget) tabs(gtx layout.Context, th *UITheme, state *BrowserStat
 								icp := dp(gtx, 14)
 								off := (slot - icp) / 2
 								o := op.Offset(image.Pt(off, off)).Push(gtx.Ops)
-								DrawIcon(gtx.Ops, IconPlus, icp, ColorTextSecondary)
+								DrawIcon(gtx.Ops, IconPlus, icp, icCol)
 								o.Pop()
 								return layout.Dimensions{Size: image.Pt(slot, slot)}
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(9)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return label(gtx, th, 12.5, ColorTextSecondary, "New Tab", font.Normal)
+								return label(gtx, th, 12.5, txtCol, "New Tab", font.Normal)
 							}),
 						)
 					})
@@ -530,11 +530,16 @@ func (s *SidebarWidget) tabs(gtx layout.Context, th *UITheme, state *BrowserStat
 }
 
 func (s *SidebarWidget) tabRow(gtx layout.Context, th *UITheme, state *BrowserState, i, rowH int) layout.Dimensions {
+	w := gtx.Constraints.Max.X
+	if w <= 0 || rowH <= 0 {
+		return layout.Dimensions{}
+	}
 	tab := state.Tabs[i]
 	active := i == state.ActiveTab
-	w := gtx.Constraints.Max.X
 	isWeb := IsWebURL(tab.Page.URL)
 	hov := s.tabClicks[i].Hovered() || s.tabCloses[i].Hovered() || (isWeb && s.tabPins[i].Hovered())
+	showActions := active || hov
+
 	r := image.Rect(0, 0, w, rowH)
 	if active {
 		FillRRect(gtx.Ops, r, dp(gtx, 8), ColorActivePill)
@@ -544,37 +549,43 @@ func (s *SidebarWidget) tabRow(gtx layout.Context, th *UITheme, state *BrowserSt
 	}
 	gtx.Constraints = layout.Exact(image.Pt(w, rowH))
 
-	btnSide := dp(gtx, 24)
-	btnY := (rowH - btnSide) / 2
-	btnGap := dp(gtx, 2)
-	rightPad := dp(gtx, 4)
-	closeX := w - rightPad - btnSide
-	pinX := closeX - btnGap - btnSide
-	btnRad := dp(gtx, 6)
-	showActions := hov
+	pillW := dp(gtx, 26)
+	pillH := dp(gtx, 24)
+	pillY := (rowH - pillH) / 2
+	pillRad := dp(gtx, 7)
+	pillGap := dp(gtx, 4)
+	rightPad := dp(gtx, 5)
+	closeX := w - rightPad - pillW
+	pinX := closeX - pillGap - pillW
 
-	// Title/click area.
-	contentW := w - dp(gtx, 8)
-	if showActions {
-		if isWeb {
-			contentW = pinX - dp(gtx, 2)
-		} else {
-			contentW = closeX - dp(gtx, 2)
-		}
+	// Strictly non-overlapping hit columns across [0, w) so tabClicks[i] can NEVER
+	// swallow pointer clicks meant for tabPins[i] or tabCloses[i], with zero dead gap.
+	leftEnd := closeX
+	if isWeb {
+		leftEnd = pinX
 	}
-	if contentW < dp(gtx, 40) {
-		contentW = w
+	if leftEnd < dp(gtx, 40) {
+		leftEnd = w
 	}
-	g := gtx
-	g.Constraints = layout.Exact(image.Pt(contentW, rowH))
-	s.tabClicks[i].Layout(g, func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+
+	// Render tab icon + title; keep full width when actions are hidden and clear pills when shown.
+	titleW := w - dp(gtx, 8)
+	if showActions && leftEnd < titleW {
+		titleW = leftEnd
+	}
+	{
+		tg := gtx
+		tg.Constraints = layout.Exact(image.Pt(titleW, rowH))
+		layout.Inset{Left: unit.Dp(10), Right: unit.Dp(4)}.Layout(tg, func(gtx layout.Context) layout.Dimensions {
 			return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				gtx.Constraints.Min = image.Point{}
 				iconCol := ColorTextSecondary
 				textCol := ColorTextSecondary
 				if active {
-					iconCol = WithAlpha(ColorTextPrimary, 0xDF)
+					iconCol = WithAlpha(ColorTextPrimary, 0xE6)
+					textCol = ColorTextPrimary
+				} else if hov {
+					iconCol = WithAlpha(ColorTextPrimary, 0xD8)
 					textCol = ColorTextPrimary
 				}
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
@@ -589,49 +600,66 @@ func (s *SidebarWidget) tabRow(gtx layout.Context, th *UITheme, state *BrowserSt
 				)
 			})
 		})
-	})
+	}
 
-	// Comfortable 24x24dp pin button for web tabs (revealed on hover, next to close button).
-	if isWeb {
+	// Tab-select clickable strictly bounded to [0, leftEnd) x [0, rowH).
+	{
+		g := gtx
+		g.Constraints = layout.Exact(image.Pt(leftEnd, rowH))
+		s.tabClicks[i].Layout(g, func(gtx layout.Context) layout.Dimensions {
+			return layout.Dimensions{Size: image.Pt(leftEnd, rowH)}
+		})
+	}
+
+	drawActionPill := func(gtx layout.Context, c *widget.Clickable, kind IconKind, iconDp int) {
+		bg := WithAlpha(ColorSurfaceDeep, 0xCC)
+		borderCol := ColorBorderSoft
+		icCol := WithAlpha(ColorTextPrimary, 0xD8)
+		if c.Hovered() {
+			bg = ColorHoverBright
+			borderCol = WithAlpha(ColorOmniboxBorder, 0xE8)
+			icCol = ColorIconBright
+		}
+		o := op.Offset(image.Pt(0, pillY)).Push(gtx.Ops)
+		pr := image.Rect(0, 0, pillW, pillH)
+		FillRRect(gtx.Ops, pr, pillRad, bg)
+		StrokeRRect(gtx.Ops, pr, pillRad, 1, borderCol)
+		icp := dp(gtx, iconDp)
+		io := op.Offset(image.Pt((pillW-icp)/2, (pillH-icp)/2)).Push(gtx.Ops)
+		DrawIcon(gtx.Ops, kind, icp, icCol)
+		io.Pop()
+		o.Pop()
+	}
+
+	// Pin rounded pill (26x24dp) for web tabs: non-overlapping hit zone [pinX, closeX) x [0, rowH).
+	if isWeb && pinX >= leftEnd && closeX > pinX {
+		hitW := closeX - pinX
 		pg := gtx
-		pg.Constraints = layout.Exact(image.Pt(btnSide, btnSide))
-		pst := op.Offset(image.Pt(pinX, btnY)).Push(gtx.Ops)
+		pg.Constraints = layout.Exact(image.Pt(hitW, rowH))
+		pst := op.Offset(image.Pt(pinX, 0)).Push(gtx.Ops)
 		s.tabPins[i].Layout(pg, func(gtx layout.Context) layout.Dimensions {
 			if showActions {
-				c := ColorTextSecondary
-				if s.tabPins[i].Hovered() {
-					FillRRect(gtx.Ops, image.Rect(0, 0, btnSide, btnSide), btnRad, ColorHoverTint)
-					c = ColorTextPrimary
-				}
-				icp := dp(gtx, 13)
-				o := op.Offset(image.Pt((btnSide-icp)/2, (btnSide-icp)/2)).Push(gtx.Ops)
-				DrawIcon(gtx.Ops, IconPin, icp, c)
-				o.Pop()
+				drawActionPill(gtx, &s.tabPins[i], IconPin, 13)
 			}
-			return layout.Dimensions{Size: image.Pt(btnSide, btnSide)}
+			return layout.Dimensions{Size: image.Pt(hitW, rowH)}
 		})
 		pst.Pop()
 	}
 
-	// Comfortable 24x24dp close button with crisp 12dp × glyph (revealed on row hover).
-	cg := gtx
-	cg.Constraints = layout.Exact(image.Pt(btnSide, btnSide))
-	st := op.Offset(image.Pt(closeX, btnY)).Push(gtx.Ops)
-	s.tabCloses[i].Layout(cg, func(gtx layout.Context) layout.Dimensions {
-		if showActions {
-			c := ColorTextSecondary
-			if s.tabCloses[i].Hovered() {
-				FillRRect(gtx.Ops, image.Rect(0, 0, btnSide, btnSide), btnRad, ColorHoverTint)
-				c = ColorTextPrimary
+	// Close × rounded pill (26x24dp): non-overlapping hit zone [closeX, w) x [0, rowH).
+	if closeX >= leftEnd && w > closeX {
+		hitW := w - closeX
+		cg := gtx
+		cg.Constraints = layout.Exact(image.Pt(hitW, rowH))
+		cst := op.Offset(image.Pt(closeX, 0)).Push(gtx.Ops)
+		s.tabCloses[i].Layout(cg, func(gtx layout.Context) layout.Dimensions {
+			if showActions {
+				drawActionPill(gtx, &s.tabCloses[i], IconClose, 13)
 			}
-			icp := dp(gtx, 12)
-			o := op.Offset(image.Pt((btnSide-icp)/2, (btnSide-icp)/2)).Push(gtx.Ops)
-			DrawIcon(gtx.Ops, IconClose, icp, c)
-			o.Pop()
-		}
-		return layout.Dimensions{Size: image.Pt(btnSide, btnSide)}
-	})
-	st.Pop()
+			return layout.Dimensions{Size: image.Pt(hitW, rowH)}
+		})
+		cst.Pop()
+	}
 	return layout.Dimensions{Size: image.Pt(w, rowH)}
 }
 
@@ -651,97 +679,142 @@ func (s *SidebarWidget) layoutTabLeadingIcon(gtx layout.Context, tab *Tab, fallb
 	return layout.Dimensions{Size: image.Pt(slot, slot)}
 }
 
+func formatCompactSpeed(timings types.PageTimings) string {
+	if timings.TotalMs <= 0 {
+		return "FF 133"
+	}
+	if timings.TotalMs < 1.0 {
+		return fmt.Sprintf("%.2f ms", timings.TotalMs)
+	}
+	if timings.TotalMs < 10.0 {
+		return fmt.Sprintf("%.1f ms", timings.TotalMs)
+	}
+	return fmt.Sprintf("%.0f ms", timings.TotalMs)
+}
+
 func (s *SidebarWidget) footer(gtx layout.Context, th *UITheme, state *BrowserState, ps types.PoisonStats, mods []types.ModInfo, cb SidebarCallbacks) layout.Dimensions {
-	if s.poison.Clicked(gtx) {
-		fire(cb.OnTogglePoisonDrawer)
+	if gtx.Constraints.Max.X <= 0 || gtx.Constraints.Max.Y <= 0 {
+		return layout.Dimensions{}
 	}
-	if s.mods.Clicked(gtx) {
-		fire(cb.OnToggleModsDrawer)
+	tab := state.CurrentTab()
+	poisonActive := state.ActiveDrawer == DrawerPoison || (tab != nil && tab.Route() == RoutePoison)
+	modsActive := state.ActiveDrawer == DrawerMods || (tab != nil && tab.Route() == RouteMods)
+	aboutActive := tab != nil && tab.Route() == RouteAbout
+
+	btnH := dp(gtx, 32)
+	if btnH > gtx.Constraints.Max.Y {
+		btnH = gtx.Constraints.Max.Y
 	}
-	if s.about.Clicked(gtx) {
-		fire(cb.OnOpenAbout)
-	}
-	active := 0
-	for _, m := range mods {
-		if m.Enabled {
-			active++
-		}
-	}
-	rowH := dp(gtx, 30)
-	row := func(c *widget.Clickable, body func(gtx layout.Context) layout.Dimensions) layout.Widget {
+	iconBtnW := dp(gtx, 34)
+	rad := dp(gtx, 8)
+	mutedIcon := WithAlpha(ColorTextSecondary, 0xBA)
+
+	dockIconBtn := func(c *widget.Clickable, kind IconKind, isActive bool, accentCol color.NRGBA, statusDot bool) layout.Widget {
 		return func(gtx layout.Context) layout.Dimensions {
-			w := gtx.Constraints.Max.X
-			gtx.Constraints = layout.Exact(image.Pt(w, rowH))
+			w := iconBtnW
+			if w > gtx.Constraints.Max.X {
+				w = gtx.Constraints.Max.X
+			}
+			gtx.Constraints = layout.Exact(image.Pt(w, btnH))
 			return c.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				r := image.Rect(0, 0, w, rowH)
-				bg := ColorTileBg
+				r := image.Rect(0, 0, w, btnH)
+				icCol := mutedIcon
 				if c.Hovered() {
-					bg = ColorHoverTint
+					FillRRect(gtx.Ops, r, rad, ColorHoverBright)
+					icCol = ColorIconBright
+					if isActive {
+						StrokeRRect(gtx.Ops, r, rad, 1, WithAlpha(accentCol, 0x80))
+						icCol = accentCol
+					}
+				} else if isActive {
+					FillRRect(gtx.Ops, r, rad, ColorActivePill)
+					StrokeRRect(gtx.Ops, r, rad, 1, WithAlpha(accentCol, 0x70))
+					icCol = accentCol
 				}
-				FillRRect(gtx.Ops, r, dp(gtx, 8), bg)
-				StrokeRRect(gtx.Ops, r, dp(gtx, 8), 1, ColorBorderSoft)
-				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min = image.Pt(gtx.Constraints.Max.X, 0)
-						return body(gtx)
-					})
-				})
+
+				icp := dp(gtx, 16)
+				ox := (w - icp) / 2
+				oy := (btnH - icp) / 2
+				o := op.Offset(image.Pt(ox, oy)).Push(gtx.Ops)
+				DrawIcon(gtx.Ops, kind, icp, icCol)
+				o.Pop()
+
+				if statusDot {
+					dotSz := dp(gtx, 5)
+					if dotSz < 4 {
+						dotSz = 4
+					}
+					dx := ox + icp - dp(gtx, 2)
+					dy := oy - dp(gtx, 1)
+					if dy < dp(gtx, 3) {
+						dy = dp(gtx, 3)
+					}
+					FillRRect(gtx.Ops, image.Rect(dx, dy, dx+dotSz, dy+dotSz), dotSz/2, ColorCyan)
+				}
+				return layout.Dimensions{Size: image.Pt(w, btnH)}
 			})
 		}
 	}
-	gap := layout.Spacer{Height: unit.Dp(6)}
-	return layout.Flex{Axis: layout.Vertical, Alignment: layout.Start}.Layout(gtx,
-		layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
-		layout.Rigid(row(&s.poison, func(gtx layout.Context) layout.Dimensions {
-			return footerItem(gtx, th, IconPoison, "Poison", fmt.Sprint(ps.TotalEvents), ps.Enabled, true)
-		})),
-		layout.Rigid(gap.Layout),
-		layout.Rigid(row(&s.mods, func(gtx layout.Context) layout.Dimensions {
-			return footerItem(gtx, th, IconMods, "Mods", fmt.Sprint(active), active > 0, false)
-		})),
-		layout.Rigid(gap.Layout),
-		layout.Rigid(row(&s.about, func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return LayoutIcon(gtx, IconSpeed, 13, ColorWarning)
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min = image.Point{}
-					return label(gtx, th, 11.5, ColorTextSecondary, FormatSpeedPill(state.LastTimings), font.Normal)
-				}),
-			)
-		})),
-	)
-}
 
-func footerItem(gtx layout.Context, th *UITheme, kind IconKind, name, count string, on, dot bool) layout.Dimensions {
-	col := ColorTextMuted
-	if on {
-		col = ColorCyan
-	}
-	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			d := LayoutIcon(gtx, kind, 14, col)
-			if dot && on {
-				r := dp(gtx, 2)
-				c := image.Pt(d.Size.X-r, r)
-				FillRRect(gtx.Ops, image.Rect(c.X-r, c.Y-r, c.X+r, c.Y+r), r, ColorCyan)
+	speedText := formatCompactSpeed(state.LastTimings)
+	aboutBtn := func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min.Y = btnH
+		gtx.Constraints.Max.Y = btnH
+		showText := gtx.Constraints.Max.X >= dp(gtx, 56)
+		return s.about.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			icCol := mutedIcon
+			txtCol := mutedIcon
+			if s.about.Hovered() {
+				icCol = ColorIconBright
+				txtCol = ColorIconBright
+			} else if aboutActive {
+				icCol = ColorAccentBright
+				txtCol = ColorTextPrimary
 			}
-			return d
-		}),
-		layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			gtx.Constraints.Min = image.Point{}
-			return label(gtx, th, 12, ColorTextPrimary, name, font.Medium)
-		}),
+
+			m := op.Record(gtx.Ops)
+			dims := layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min = image.Point{}
+					if !showText {
+						return LayoutIcon(gtx, IconSpeed, 14, icCol)
+					}
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return LayoutIcon(gtx, IconSpeed, 13, icCol)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(5)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return label(gtx, th, 11, txtCol, speedText, font.Medium)
+						}),
+					)
+				})
+			})
+			call := m.Stop()
+
+			r := image.Rect(0, 0, dims.Size.X, btnH)
+			if s.about.Hovered() {
+				FillRRect(gtx.Ops, r, rad, ColorHoverBright)
+				if aboutActive {
+					StrokeRRect(gtx.Ops, r, rad, 1, WithAlpha(ColorAccentBright, 0x80))
+				}
+			} else if aboutActive {
+				FillRRect(gtx.Ops, r, rad, ColorActivePill)
+				StrokeRRect(gtx.Ops, r, rad, 1, WithAlpha(ColorAccentBright, 0x70))
+			}
+			call.Add(gtx.Ops)
+			return layout.Dimensions{Size: image.Pt(dims.Size.X, btnH)}
+		})
+	}
+
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Rigid(dockIconBtn(&s.poison, IconPoison, poisonActive, ColorCyan, ps.Enabled)),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+		layout.Rigid(dockIconBtn(&s.mods, IconMods, modsActive, ColorAccentBright, false)),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+			return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, btnH)}
 		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			gtx.Constraints.Min = image.Point{}
-			return label(gtx, th, 11.5, col, count, font.Normal)
-		}),
+		layout.Rigid(aboutBtn),
 	)
 }
 

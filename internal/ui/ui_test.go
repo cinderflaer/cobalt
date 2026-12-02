@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"gioui.org/f32"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
@@ -1030,14 +1032,15 @@ func TestVisualSpecAudit(t *testing.T) {
 	}
 }
 
-func TestFooterGatedBySidebar(t *testing.T) {
+func TestFooterAlwaysAccessibleDock(t *testing.T) {
 	sb := readSrc(t, "sidebar.go")
-	if !strings.Contains(sb, "state.ShouldShowFooter()") {
-		t.Error("sidebar must gate its footer on state.ShouldShowFooter()")
+	if strings.Contains(sb, "footerTag") || strings.Contains(sb, "state.ShouldShowFooter()") {
+		t.Error("sidebar bottom icon dock must always remain accessible and never vanish via footerTag/ShouldShowFooter gating")
 	}
-	// The default state hides it.
-	if NewBrowserState(nil).ShouldShowFooter() {
-		t.Error("default footer must be hidden")
+	for _, want := range []string{"IconPoison", "IconMods", "IconSpeed", "ColorHoverBright"} {
+		if !strings.Contains(sb, want) {
+			t.Errorf("sidebar bottom dock missing %q", want)
+		}
 	}
 	_ = http.MethodGet
 }
@@ -1718,5 +1721,168 @@ func TestExtractMetaRefreshURLAndAsyncPipeline(t *testing.T) {
 	waitFor(t, a, func() bool { return !tab.Page.Loading && strings.Contains(string(tab.RawHTML), "HOP3") })
 	if tab.Page.URL != "https://hop.test/3" {
 		t.Fatalf("hop cap failed: landed at %q, want https://hop.test/3", tab.Page.URL)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 14. Sidebar Bottom Icon Dock, Tab Close/Pin Pills & Hover Luminance
+// ---------------------------------------------------------------------------
+
+func clickAt(a *BrowserApp, r *input.Router, ops *op.Ops, x, y float32) {
+	pt := f32.Pt(x, y)
+	r.Queue(pointer.Event{
+		Kind:     pointer.Move,
+		Source:   pointer.Mouse,
+		Position: pt,
+	})
+	runRouterFrame(a, r, ops)
+	r.Queue(
+		pointer.Event{
+			Kind:     pointer.Press,
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
+			Position: pt,
+		},
+		pointer.Event{
+			Kind:     pointer.Release,
+			Source:   pointer.Mouse,
+			Buttons:  0,
+			Position: pt,
+		},
+	)
+	runRouterFrame(a, r, ops)
+	runRouterFrame(a, r, ops)
+}
+
+func TestSidebarFooterDockClicksNeverVanish(t *testing.T) {
+	a, _, _, _ := newTestApp(t)
+	var r input.Router
+	var ops op.Ops
+
+	// Initial layout establishes clickable hit rects at 1280x800 (sidebar 216px wide, 10px bottom inset, 34px footer).
+	runRouterFrame(a, &r, &ops)
+
+	// Exact coordinates of bottom icon dock buttons (y = 800 - 10 - 17 = 773).
+	const dockY = 773
+	const poisonX = 12 + 17     // 29 (first 34px icon button)
+	const modsX = 12 + 34 + 4 + 17 // 67 (second 34px icon button)
+	const aboutX = 216 - 10 - 20   // 186 (right-aligned FF/speed pill)
+
+	// 1. First click on Poison opens DrawerPoison immediately and never vanishes!
+	clickAt(a, &r, &ops, poisonX, dockY)
+	if a.State().ActiveDrawer != DrawerPoison {
+		t.Fatalf("first click on Poison button: drawer=%v, want DrawerPoison", a.State().ActiveDrawer)
+	}
+
+	// Move pointer away and render several frames; dock must remain interactive on next click.
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(600, 400)})
+	runRouterFrame(a, &r, &ops)
+	runRouterFrame(a, &r, &ops)
+	if a.State().ActiveDrawer != DrawerPoison {
+		t.Fatalf("DrawerPoison closed unexpectedly on pointer leave: drawer=%v", a.State().ActiveDrawer)
+	}
+
+	// Clicking Poison a second time closes it cleanly (proving footer stayed rendered & hit-testable).
+	clickAt(a, &r, &ops, poisonX, dockY)
+	if a.State().ActiveDrawer != DrawerNone {
+		t.Fatalf("second click on Poison button: drawer=%v, want DrawerNone", a.State().ActiveDrawer)
+	}
+
+	// 2. Click on Mods opens DrawerMods cleanly.
+	clickAt(a, &r, &ops, modsX, dockY)
+	if a.State().ActiveDrawer != DrawerMods {
+		t.Fatalf("click on Mods button: drawer=%v, want DrawerMods", a.State().ActiveDrawer)
+	}
+
+	// 3. Click on About navigates to cobalt://about and closes open drawer.
+	clickAt(a, &r, &ops, aboutX, dockY)
+	if a.State().CurrentTab().Route() != RouteAbout {
+		t.Fatalf("click on About button: url=%q route=%v, want RouteAbout", a.State().CurrentTab().Page.URL, a.State().CurrentTab().Route())
+	}
+	if a.State().ActiveDrawer != DrawerNone {
+		t.Fatalf("click on About button should close open drawer, got %v", a.State().ActiveDrawer)
+	}
+}
+
+func TestSidebarTabCloseAndPinPillClicks(t *testing.T) {
+	a, n, _, _ := newTestApp(t)
+	n.pages["https://example.com/"] = &types.FetchResponse{URL: "https://example.com/", StatusCode: 200, Body: []byte("<html>ex</html>")}
+	n.pages["https://go.dev/"] = &types.FetchResponse{URL: "https://go.dev/", StatusCode: 200, Body: []byte("<html>go</html>")}
+
+	a.State().NewTab("https://example.com/")
+	a.State().NewTab("https://go.dev/")
+	// Tabs: [0] cobalt://home, [1] https://example.com/ (inactive), [2] https://go.dev/ (active).
+	if len(a.State().Tabs) != 3 || a.State().ActiveTab != 2 {
+		t.Fatalf("setup tabs=%d active=%d", len(a.State().Tabs), a.State().ActiveTab)
+	}
+
+	var r input.Router
+	var ops op.Ops
+	runRouterFrame(a, &r, &ops)
+
+	// Sidebar geometry (1280x800, unitMetric):
+	// inset top=10, topRow=26, sp=10, omnibox=34, sp=10 => tabs start at y=90.
+	// Row pitch = 34 (rowH) + 3 (bottom inset) = 37.
+	// Row 0: y=90..124 (mid 107)
+	// Row 1: y=127..161 (mid 144)
+	// Row 2: y=164..198 (mid 181)
+	// Inner width = 216 - 12 - 10 = 194, starting at x=12.
+	// Close pill (26x24): closeX = 194 - 5 - 26 = 163 => center x = 12 + 163 + 13 = 188.
+	// Pin pill (26x24):   pinX = 163 - 4 - 26 = 133   => center x = 12 + 133 + 13 = 158.
+	const closePillX = 188
+	const pinPillX = 158
+
+	// 1. Click exact coordinates of inactive Row 1's close × pill: must close tab 1, NOT select it!
+	clickAt(a, &r, &ops, closePillX, 144)
+	if len(a.State().Tabs) != 2 {
+		t.Fatalf("clicking tab 1 close × pill did not close tab: len=%d active=%d url=%q",
+			len(a.State().Tabs), a.State().ActiveTab, a.State().CurrentTab().Page.URL)
+	}
+	if a.State().Tabs[1].Page.URL != "https://go.dev/" {
+		t.Fatalf("expected https://example.com/ to be closed, remaining tab[1]=%q", a.State().Tabs[1].Page.URL)
+	}
+	if a.State().CurrentTab().Page.URL != "https://go.dev/" {
+		t.Fatalf("tabClicks swallowed close click or shifted wrong tab: active=%q", a.State().CurrentTab().Page.URL)
+	}
+
+	// 2. Click exact coordinates of active Row 1's (https://go.dev/) pin pill: must pin it!
+	clickAt(a, &r, &ops, pinPillX, 144)
+	if a.State().PinnedCount() != 1 {
+		t.Fatalf("clicking tab pin pill did not pin tab: pinned=%d", a.State().PinnedCount())
+	}
+
+	// 3. Click exact coordinates of the pinned tile's unpin × pill: must unpin it!
+	// Tile 0 sits at x=12..72 (tw=(194-14)/3=60), y=90..126 (tl=36).
+	// Unpin 20x20 pill at (tileW - 20 - 2, 2) => x=12+38..58 (mid 60), y=90+2..22 (mid 102).
+	clickAt(a, &r, &ops, 60, 102)
+	if a.State().PinnedCount() != 0 {
+		t.Fatalf("clicking pinned tile unpin × pill did not unpin tab: pinned=%d", a.State().PinnedCount())
+	}
+}
+
+func TestHoverColorsBrighterThanSurfaces(t *testing.T) {
+	compositeOver := func(fg, bg color.NRGBA) float64 {
+		a := float64(fg.A) / 255.0
+		r := float64(fg.R)*a + float64(bg.R)*(1-a)
+		g := float64(fg.G)*a + float64(bg.G)*(1-a)
+		b := float64(fg.B)*a + float64(bg.B)*(1-a)
+		return 0.2126*r + 0.7152*g + 0.0722*b
+	}
+
+	for _, bg := range []color.NRGBA{ColorSidebarTop, ColorSidebarBottom} {
+		tileL := compositeOver(ColorTileBg, bg)
+		hoverL := compositeOver(ColorHoverTint, bg)
+		brightL := compositeOver(ColorHoverBright, bg)
+		activeL := compositeOver(ColorActivePill, bg)
+
+		if hoverL <= tileL {
+			t.Errorf("ColorHoverTint (L=%.1f) must be brighter than ColorTileBg (L=%.1f) over %v", hoverL, tileL, bg)
+		}
+		if brightL <= activeL {
+			t.Errorf("ColorHoverBright (L=%.1f) must be brighter than ColorActivePill (L=%.1f) over %v", brightL, activeL, bg)
+		}
+		if brightL <= hoverL {
+			t.Errorf("ColorHoverBright (L=%.1f) must be brighter than ColorHoverTint (L=%.1f) over %v", brightL, hoverL, bg)
+		}
 	}
 }
