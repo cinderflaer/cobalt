@@ -48,7 +48,7 @@ Scripts run in a goja VM with a 50ms timeout — keep them fast.
 | `ublock-origin` | on | uBlock Origin / EasyList compatible filtering (`filters.txt`) |
 | `data-poisoning` | on | Swaps tracking params for decoys, spoofs beacons, poisons tracker cookies; counters in storage |
 | `cobalt-reader` | off | Reader-mode typography; removes `<aside>` and clutter |
-| `youtube-native` | on | **YouTube Native Renderer**: extracts embedded `ytInitialData` / `ytInitialPlayerResponse` JSON on YouTube home, search, and watch pages and renders fast, ad-free semantic HTML5 |
+| `youtube-native` | on | **YouTube Native Renderer**: extracts embedded `ytInitialData` / `ytInitialPlayerResponse` JSON on YouTube home, search, and watch pages and renders fast, ad-free semantic HTML5 in a dark CSS Grid layout, with a native `mpv` Play button on watch pages |
 
 ## Filter lists (uBlock Origin / EasyList)
 

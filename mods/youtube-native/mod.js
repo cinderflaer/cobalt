@@ -28,29 +28,33 @@ var PLAYER_MARKERS = [
 ];
 
 var YT_STYLE = [
-  "body{margin:0;padding:0;background:#0f141c;color:#e6edf5;font-family:sans-serif;font-size:15px;line-height:1.5;}",
-  "a{color:#7cb3ff;text-decoration:none;}",
+  "body{margin:0;padding:0;background:#0f0f0f;color:#f1f1f1;font-family:sans-serif;font-size:15px;line-height:1.5;}",
+  "a{color:#3ea6ff;text-decoration:none;}",
   "a:hover{text-decoration:underline;}",
-  ".yt-header{background:#18202c;border-bottom:1px solid #2b3848;padding:14px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;}",
-  ".yt-brand{font-size:20px;font-weight:bold;color:#ff4e45;letter-spacing:-0.3px;}",
-  ".yt-search{display:flex;gap:8px;flex:1;max-width:620px;}",
-  ".yt-search input[type=text]{flex:1;min-width:180px;padding:8px 12px;background:#0f141c;color:#e6edf5;border:1px solid #394a60;border-radius:6px;font-size:14px;}",
-  ".yt-search input[type=submit]{padding:8px 16px;background:#2b6cb0;color:#ffffff;border:1px solid #3b82f6;border-radius:6px;font-size:14px;font-weight:bold;}",
-  ".yt-main{max-width:1180px;margin:0 auto;padding:20px;}",
-  ".yt-heading{margin:0 0 16px 0;font-size:20px;color:#f1f5f9;}",
-  ".yt-grid{display:flex;flex-wrap:wrap;gap:18px;}",
-  ".yt-card{width:340px;background:#161e29;border:1px solid #273344;border-radius:8px;padding:12px;}",
-  ".yt-thumb{display:block;border-radius:6px;background:#0a0e14;margin-bottom:10px;}",
+  ".yt-header{background:#0f0f0f;border-bottom:1px solid #272727;padding:12px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;}",
+  ".yt-brand{display:inline-block;padding:3px 10px;background:#ff0000;color:#ffffff;border-radius:8px;font-size:16px;font-weight:bold;}",
+  ".yt-search{display:flex;gap:8px;flex:1;max-width:620px;margin:0 auto;}",
+  ".yt-search input[type=text]{flex:1;min-width:180px;padding:8px 14px;background:#121212;color:#f1f1f1;border:1px solid #303030;border-radius:20px;font-size:14px;}",
+  ".yt-search input[type=submit]{padding:8px 16px;background:#272727;color:#f1f1f1;border:1px solid #303030;border-radius:20px;font-size:14px;font-weight:bold;}",
+  ".yt-cats{padding:10px 20px;display:flex;gap:10px;flex-wrap:wrap;border-bottom:1px solid #272727;}",
+  ".yt-cats a{display:inline-block;padding:6px 14px;background:#272727;color:#f1f1f1;border-radius:8px;font-size:14px;}",
+  ".yt-main{max-width:1480px;margin:0 auto;padding:20px;}",
+  ".yt-heading{margin:0 0 16px 0;font-size:20px;color:#ffffff;}",
+  ".yt-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:20px;}",
+  ".yt-card{background:#181818;border-radius:12px;padding:10px;box-shadow:0 2px 8px rgba(0,0,0,0.5);}",
+  ".yt-thumb{display:block;width:100%;border-radius:12px;background:#000000;margin-bottom:10px;}",
   ".yt-title{margin:0 0 6px 0;font-size:15px;line-height:1.35;}",
-  ".yt-title a{color:#f1f5f9;}",
-  ".yt-meta{margin:0;font-size:13px;color:#9fb0c6;}",
-  ".yt-dur{display:inline-block;margin-left:6px;padding:1px 6px;background:#253244;color:#dce6f2;border-radius:4px;font-size:12px;}",
-  ".yt-empty{background:#161e29;border:1px solid #273344;border-radius:8px;padding:24px;max-width:640px;}",
-  ".yt-empty h2{margin:0 0 8px 0;font-size:18px;color:#f1f5f9;}",
-  ".yt-empty p{margin:0;color:#a8b8cc;}",
-  ".yt-watch-hero{background:#161e29;border:1px solid #273344;border-radius:10px;padding:18px;margin-bottom:24px;}",
-  ".yt-watch-hero h1{margin:14px 0 8px 0;font-size:22px;color:#f8fafc;}",
-  ".yt-desc{margin:12px 0 0 0;padding-top:12px;border-top:1px solid #273344;color:#cbd5e1;font-size:14px;white-space:pre-wrap;}"
+  ".yt-title a{color:#ffffff;}",
+  ".yt-meta{margin:0;font-size:13px;color:#aaaaaa;}",
+  ".yt-dur{display:inline-block;margin-left:6px;padding:1px 6px;background:#000000;color:#ffffff;border-radius:4px;font-size:12px;}",
+  ".yt-empty{background:#181818;border-radius:12px;padding:24px;max-width:640px;}",
+  ".yt-empty h2{margin:0 0 8px 0;font-size:18px;color:#ffffff;}",
+  ".yt-empty p{margin:0;color:#aaaaaa;}",
+  ".yt-watch-hero{background:#181818;border-radius:12px;padding:18px;margin-bottom:24px;box-shadow:0 2px 8px rgba(0,0,0,0.5);}",
+  ".yt-watch-hero h1{margin:14px 0 8px 0;font-size:22px;color:#ffffff;}",
+  ".yt-player{display:block;width:100%;max-width:960px;background:#000000;border-radius:12px;}",
+  ".yt-play{display:inline-block;margin:12px 0;padding:12px 22px;background:#ff0000;color:#ffffff;border-radius:24px;font-size:16px;font-weight:bold;}",
+  ".yt-desc{margin:12px 0 0 0;padding:12px;background:#272727;border-radius:12px;color:#f1f1f1;font-size:14px;white-space:pre-wrap;}"
 ].join("");
 
 function escapeHTML(s) {
@@ -511,12 +515,13 @@ function findPrimaryAndSecondaryInfo(root) {
 function renderHeader(query) {
   return [
     '<header class="yt-header">',
-    '<a class="yt-brand" href="https://www.youtube.com/">YouTube</a>',
+    '<a class="yt-brand" href="https://www.youtube.com/">&#9654; YouTube</a>',
     '<form class="yt-search" action="https://www.youtube.com/results" method="GET">',
     '<input type="text" name="search_query" value="' + escapeHTML(query) + '" placeholder="Search YouTube...">',
     '<input type="submit" value="Search">',
     '</form>',
-    '</header>'
+    '</header>',
+    '<nav class="yt-cats"><a href="https://www.youtube.com/feed/trending">Trending</a><a href="https://www.youtube.com/results?search_query=music">Music</a><a href="https://www.youtube.com/results?search_query=gaming">Gaming</a><a href="https://www.youtube.com/results?search_query=tech">Tech</a><a href="https://www.youtube.com/results?search_query=news">News</a></nav>'
   ].join("");
 }
 
@@ -547,7 +552,7 @@ function renderVideoCard(v) {
 
 function wrapPage(title, query, bodyHTML) {
   return [
-    '<!doctype html><html lang="en"><head><meta charset="utf-8">',
+    '<!doctype html><html lang="en" data-cobalt-youtube="1"><head><meta charset="utf-8">',
     '<title>' + escapeHTML(title) + '</title>',
     '<style>' + YT_STYLE + '</style>',
     '</head><body>',
@@ -583,6 +588,7 @@ function renderWatchPage(videoID, details, related) {
   var title = details.title || ("Video " + videoID);
   var thumbURL = "https://i.ytimg.com/vi/" + videoID + "/hqdefault.jpg";
   var safeTitle = escapeHTML(title);
+  var playURL = "https://www.youtube.com/watch?v=" + videoID;
 
   var metaParts = [];
   if (details.channel) {
@@ -603,7 +609,8 @@ function renderWatchPage(videoID, details, related) {
 
   var hero = [
     '<section class="yt-watch-hero">',
-    '<img class="yt-thumb" src="' + thumbURL + '" width="640" height="360" alt="' + safeTitle + '">',
+    '<video class="yt-player" poster="' + thumbURL + '" data-cobalt-play="' + playURL + '"></video>',
+    '<a class="yt-play" href="' + playURL + '" data-cobalt-play="' + playURL + '">&#9654; Play in Native Player (mpv)</a>',
     '<h1>' + safeTitle + '</h1>',
     '<p class="yt-meta">' + metaParts.join(" &middot; ") + '</p>',
     desc ? ('<p class="yt-desc">' + escapeHTML(desc) + '</p>') : '',
@@ -625,6 +632,7 @@ function renderWatchPage(videoID, details, related) {
 cobalt.registerHook("onDOM", function (doc) {
   var html = doc.html || "";
   if (!html) return;
+  if (html.indexOf('data-cobalt-youtube="1"') !== -1) return;
 
   var url = doc.url || "";
   var path = getURLPath(url).toLowerCase();
