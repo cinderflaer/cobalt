@@ -15,8 +15,10 @@ import (
 	"github.com/cinderflaer/cobalt/internal/media"
 	"github.com/cinderflaer/cobalt/internal/mod"
 	cnet "github.com/cinderflaer/cobalt/internal/net"
+	"github.com/cinderflaer/cobalt/internal/proxy"
 	"github.com/cinderflaer/cobalt/internal/types"
 	"github.com/cinderflaer/cobalt/internal/ui"
+	"github.com/cinderflaer/cobalt/internal/webkit"
 )
 
 const (
@@ -269,17 +271,36 @@ func (f *Frame) NewUIApp() *ui.BrowserApp {
 	)
 }
 
-// RunUI launches Cobalt's native Gio desktop browser window.
+// RunWebKitUI starts Cobalt's loopback-only Firefox 133/uBlock/Data-Poisoning/Clean-Links
+// privacy proxy and launches Cobalt's Wayland translucent frosted-glass GTK4 + WebKitGTK 6.0 shell.
+func (f *Frame) RunWebKitUI(initialURL string) error {
+	proxySrv, err := proxy.New(f.NetClient, f.ModManager, proxy.WithConfig(f.Config))
+	if err != nil {
+		return fmt.Errorf("frame: start local privacy proxy: %w", err)
+	}
+	defer func() { _ = proxySrv.Close() }()
+
+	wkApp := webkit.NewApp(f.Config, f.NetClient, f.ModManager, proxySrv.ProxyURL())
+	defer wkApp.Close()
+
+	return wkApp.Run(initialURL)
+}
+
+// RunUI launches Cobalt's desktop browser window using the configured engine
+// ("webkit" default: GTK4 + WebKitGTK 6.0 + local privacy proxy; "cobalt": from-scratch Go/Gio engine).
 // If initialURL is non-empty and differs from HomeURL, the first tab navigates to it on startup.
 func (f *Frame) RunUI(initialURL string) error {
-	browserApp := f.NewUIApp()
-	defer browserApp.Close()
+	if f.Config != nil && strings.EqualFold(strings.TrimSpace(f.Config.UI.Engine), config.EngineCobalt) {
+		browserApp := f.NewUIApp()
+		defer browserApp.Close()
 
-	initial := strings.TrimSpace(initialURL)
-	if initial != "" && !strings.EqualFold(initial, f.Config.UI.HomeURL) {
-		browserApp.Navigate(initial)
+		initial := strings.TrimSpace(initialURL)
+		if initial != "" && !strings.EqualFold(initial, f.Config.UI.HomeURL) {
+			browserApp.Navigate(initial)
+		}
+		return browserApp.Run()
 	}
-	return browserApp.Run()
+	return f.RunWebKitUI(initialURL)
 }
 
 // Close shuts down Frame's owned networking, poisoning, media player, and background resources idempotently.

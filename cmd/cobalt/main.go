@@ -14,6 +14,7 @@ import (
 )
 
 func main() {
+	engineFlag := flag.String("engine", "", "Browser engine: webkit (default, GTK4 + WebKitGTK 6.0) or cobalt (from-scratch Go engine)")
 	urlFlag := flag.String("url", "", "Initial URL to open (defaults to cobalt://home)")
 	benchURL := flag.String("bench", "", "Headless benchmark mode: load URL and print per-stage timing breakdown")
 	noDecoys := flag.Bool("no-decoys", false, "Disable background decoy traffic (useful for offline or benchmark runs)")
@@ -29,6 +30,15 @@ func main() {
 	cfg, err := config.Load("")
 	if err != nil {
 		log.Fatalf("cobalt: failed to load config: %v", err)
+	}
+
+	if eng := strings.ToLower(strings.TrimSpace(*engineFlag)); eng != "" {
+		switch eng {
+		case config.EngineWebKit, config.EngineCobalt:
+			cfg.UI.Engine = eng
+		default:
+			log.Fatalf("cobalt: unsupported --engine %q (expected %q or %q)", eng, config.EngineWebKit, config.EngineCobalt)
+		}
 	}
 
 	var frameOpts []app.Option

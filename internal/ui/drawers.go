@@ -5,7 +5,6 @@ import (
 	"image"
 
 	"gioui.org/layout"
-	"gioui.org/unit"
 	"gioui.org/widget"
 	"github.com/cinderflaer/cobalt/internal/types"
 )
@@ -66,18 +65,17 @@ func (d *DrawerWidget) Layout(gtx layout.Context, th *UITheme, kind DrawerKind, 
 		return layout.Dimensions{Size: size}
 	})
 
-	inset := gtx.Dp(ViewportInsetDp)
 	w := gtx.Dp(DrawerWidthDp)
-	if w > size.X-2*inset {
-		w = size.X - 2*inset
+	if w > size.X {
+		w = size.X
 	}
-	h := size.Y - 2*inset
-	if w < 0 || h < 0 {
+	h := size.Y
+	if w <= 0 || h <= 0 {
 		return layout.Dimensions{Size: size}
 	}
 	gtx.Constraints.Min = image.Pt(w, h)
 	gtx.Constraints.Max = image.Pt(w, h)
-	layout.E.Layout(layout.Context{
+	layout.W.Layout(layout.Context{
 		Constraints: layout.Exact(size),
 		Metric:      gtx.Metric,
 		Now:         gtx.Now,
@@ -85,19 +83,16 @@ func (d *DrawerWidget) Layout(gtx layout.Context, th *UITheme, kind DrawerKind, 
 		Values:      gtx.Values,
 		Source:      gtx.Source,
 		Ops:         gtx.Ops,
-	}, func(ogtx layout.Context) layout.Dimensions {
-		return layout.Inset{Top: unit.Dp(ViewportInsetDp), Bottom: unit.Dp(ViewportInsetDp), Right: unit.Dp(ViewportInsetDp)}.Layout(ogtx, func(_ layout.Context) layout.Dimensions {
-			return d.panel.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return pgSurface(gtx, ColorSurfaceGlass, ColorDivider, CornerRadiusDp, 0, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min = gtx.Constraints.Max
-					return layout.UniformInset(16).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min = gtx.Constraints.Max
-						if kind == DrawerPoison {
-							return d.poison(gtx, th, poisonStats, cb)
-						}
-						return d.mods(gtx, th, mods, cb)
-					})
-				})
+	}, func(_ layout.Context) layout.Dimensions {
+		return d.panel.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			FillRect(gtx.Ops, image.Rect(0, 0, w, h), ColorSurfaceGlass)
+			FillRect(gtx.Ops, image.Rect(w-1, 0, w, h), ColorDivider)
+			return layout.UniformInset(16).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min = gtx.Constraints.Max
+				if kind == DrawerPoison {
+					return d.poison(gtx, th, poisonStats, cb)
+				}
+				return d.mods(gtx, th, mods, cb)
 			})
 		})
 	})
