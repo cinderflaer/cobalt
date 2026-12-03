@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"image/color"
-	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -108,11 +107,6 @@ func (a *App) Run(initialURL string) error {
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-
-	// Avoid JavaScriptCore overriding Go's SIGUSR1 (signal 10) preemption handler.
-	if os.Getenv("JSC_SIGNAL_FOR_GC") == "" {
-		_ = os.Setenv("JSC_SIGNAL_FOR_GC", "36")
-	}
 
 	a.initialURL = strings.TrimSpace(initialURL)
 	if a.initialURL == "" {
