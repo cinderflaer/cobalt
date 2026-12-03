@@ -2,6 +2,7 @@ package layout
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/cinderflaer/cobalt/internal/css"
 	"github.com/cinderflaer/cobalt/internal/dom"
@@ -65,15 +66,22 @@ type lineBuilder struct {
 
 	baseX, baseW float32 // full line box before float avoidance
 	openR        float32 // trailing extent of currently open inline spans
+	lineCount    int     // lines emitted in this inline formatting context
+	clamped      bool    // true once -webkit-line-clamp / line-clamp limit is reached
 }
 
 func (c *ctx) layoutInline(run []dom.NodeID, x, y, w float32, pcs *css.ComputedStyle) float32 {
 	b := lineBuilder{c: c, x0: x, y: y, avail: w, pcs: pcs, barrier: true, baseX: x, baseW: w}
 	b.band()
 	for _, id := range run {
+		if b.clamped {
+			break
+		}
 		b.walk(id)
 	}
-	b.endLine(false)
+	if !b.clamped {
+		b.endLine(false)
+	}
 	return b.y - y
 }
 
@@ -98,10 +106,10 @@ func (b *lineBuilder) dropBelow(need float32) {
 	}
 }
 
-// wrapSafety is a right-edge margin applied inside clipping boxes so text does
-// not wrap flush against the clip edge, where glyph rounding can slice letters.
+// wrapSafety is a right-edge margin applied inside self-clipping boxes so text
+// does not wrap flush against the clip edge, where glyph rounding can slice letters.
 func (b *lineBuilder) wrapSafety() float32 {
-	if b.avail <= 40 || (b.c.clipDepth == 0 && b.pcs.OverflowX == css.OverflowVisible) {
+	if b.avail <= 40 || b.pcs.OverflowX == css.OverflowVisible || b.pcs.LineClamp > 0 {
 		return 0
 	}
 	return min(max(float32(4), b.avail*0.015), b.avail*0.1)
@@ -112,6 +120,9 @@ func (b *lineBuilder) wraps(cs *css.ComputedStyle) bool {
 }
 
 func (b *lineBuilder) walk(id dom.NodeID) {
+	if b.clamped {
+		return
+	}
 	c := b.c
 	n := &c.doc.Nodes[id]
 	switch n.Type {
@@ -128,6 +139,10 @@ func (b *lineBuilder) walk(id dom.NodeID) {
 		}
 		switch n.Tag {
 		case dom.TagBr:
+			if b.pcs.LineClamp > 0 && b.lineCount+1 >= b.pcs.LineClamp {
+				b.clampFinalLine()
+				return
+			}
 			b.endLine(true)
 			if cs.Clear != css.ClearNone && b.c.fl.any() {
 				if ny := b.c.fl.clearY(clearBits(cs.Clear), b.y); ny > b.y {
@@ -260,6 +275,9 @@ func (b *lineBuilder) text(id dom.NodeID, n *dom.Node) {
 		i := 0
 		sp := false
 		for i < len(data) {
+			if b.clamped {
+				return
+			}
 			if isWS(data[i]) {
 				sp = true
 				i++
@@ -269,6 +287,10 @@ func (b *lineBuilder) text(id dom.NodeID, n *dom.Node) {
 			for j < len(data) && !isWS(data[j]) {
 				j++
 			}
+			if isZeroWidthOnly(data[i:j]) {
+				i = j
+				continue
+			}
 			if sp {
 				b.space(cs)
 				sp = false
@@ -276,19 +298,61 @@ func (b *lineBuilder) text(id dom.NodeID, n *dom.Node) {
 			b.word(owner, id, cs, data, i, j, measure(data[i:j], cs.FontSize, bold, italic, mono), true)
 			i = j
 		}
-		if sp {
+		if sp && !b.clamped {
 			b.space(cs)
 		}
 	}
 }
 
+func (b *lineBuilder) clampFinalLine() {
+	const ell = "…"
+	for len(b.frags) > 0 {
+		f := &b.frags[len(b.frags)-1]
+		if f.atomic {
+			if f.x+f.w <= b.avail {
+				break
+			}
+			b.lineW = f.x
+			b.frags = b.frags[:len(b.frags)-1]
+			continue
+		}
+		fs, bold, italic, mono := f.cs.FontSize, f.cs.FontWeight >= 600, f.cs.FontItalic, f.cs.Monospace
+		ellW := measure(ell, fs, bold, italic, mono)
+		availForFrag := max(b.avail-f.x, 0)
+		trimmed := strings.TrimRight(f.text, " \t")
+		if measure(trimmed, fs, bold, italic, mono)+ellW <= availForFrag+0.01 {
+			f.text = trimmed + ell
+			f.w = measure(f.text, fs, bold, italic, mono)
+			b.lineW = f.x + f.w
+			break
+		}
+		if availForFrag >= ellW || len(b.frags) == 1 {
+			f.text = truncateText(trimmed+ell, availForFrag, fs, bold, italic, mono)
+			f.w = measure(f.text, fs, bold, italic, mono)
+			b.lineW = f.x + f.w
+			break
+		}
+		b.lineW = f.x
+		b.frags = b.frags[:len(b.frags)-1]
+	}
+	b.endLine(false)
+	b.clamped = true
+}
+
 func (b *lineBuilder) word(owner, tid dom.NodeID, cs *css.ComputedStyle, data string, lo, hi int, w float32, canBreak bool) {
+	if b.clamped {
+		return
+	}
 	need := w + b.pendX + b.openR
 	if b.pend {
 		need += b.pendW
 	}
 	if canBreak && b.wraps(cs) {
 		if len(b.frags) > 0 && b.lineW+need > b.avail+0.01-b.wrapSafety() {
+			if b.pcs.LineClamp > 0 && b.lineCount+1 >= b.pcs.LineClamp {
+				b.clampFinalLine()
+				return
+			}
 			b.endLine(false)
 		}
 		if len(b.frags) == 0 {
@@ -353,6 +417,10 @@ func (b *lineBuilder) atomic(id dom.NodeID) {
 		need += b.pendW
 	}
 	if b.wraps(b.pcs) && len(b.frags) > 0 && b.lineW+need > b.avail+0.01 {
+		if b.pcs.LineClamp > 0 && b.lineCount+1 >= b.pcs.LineClamp {
+			b.clampFinalLine()
+			return
+		}
 		b.endLine(false)
 	}
 	if b.wraps(b.pcs) && len(b.frags) == 0 {
@@ -472,6 +540,7 @@ func (b *lineBuilder) endLine(force bool) {
 		c.hits = append(c.hits, hr)
 	}
 	c.lineN++
+	b.lineCount++
 	c.baseY = baseline
 	b.y += lineH
 	b.resetLine()

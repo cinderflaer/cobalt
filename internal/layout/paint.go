@@ -83,7 +83,22 @@ func (c *ctx) visual(dst []types.DrawCmd, r types.Rect, cs *css.ComputedStyle, l
 			ImagePosX: cs.BackgroundPosX, ImagePosY: cs.BackgroundPosY}
 		ok := false
 		if isDataURI(cs.BackgroundImage) {
-			if b := c.decodeDataImage(cs.BackgroundImage, r.W, r.H, cs.Color); len(b) > 0 {
+			bw, bh := r.W, r.H
+			switch cs.BackgroundSize.Kind {
+			case css.BgSizeAuto:
+				bw, bh = 0, 0
+			case css.BgSizeLength:
+				bw, bh = 0, 0
+				if !cs.BackgroundSize.Width.IsAuto() {
+					bw = c.res(cs.BackgroundSize.Width, r.W, cs)
+				}
+				if !cs.BackgroundSize.Height.IsAuto() {
+					bh = c.res(cs.BackgroundSize.Height, r.H, cs)
+				}
+			case css.BgSizeCover, css.BgSizeContain:
+				bw, bh = max(r.W, r.H), 0
+			}
+			if b := c.decodeDataImage(cs.BackgroundImage, bw, bh, effectiveSVGColor(cs)); len(b) > 0 {
 				cmd.ImageBytes, ok = b, true
 			}
 		} else if u := ResolveURL(c.base, cs.BackgroundImage); u != "" && isSafeSubresourceURL(u) {
@@ -188,20 +203,49 @@ func (c *ctx) emitText(r types.Rect, text string, cs *css.ComputedStyle, decorat
 func (c *ctx) finish(rootH float32, dark bool) types.DisplayList {
 	out := c.cmds[:0]
 	var maxX, maxY float32
+	var clipStack []types.Rect
 	for i := range c.cmds {
 		cm := &c.cmds[i]
 		if cm.Op == opNoop {
 			continue
 		}
-		if cm.Op != types.DrawClipPush && cm.Op != types.DrawClipPop {
-			maxX = max(maxX, cm.Rect.X+cm.Rect.W)
-			maxY = max(maxY, cm.Rect.Y+cm.Rect.H)
+		switch cm.Op {
+		case types.DrawClipPush:
+			cr := cm.Rect
+			if n := len(clipStack); n > 0 {
+				p := clipStack[n-1]
+				x0 := max(cr.X, p.X)
+				y0 := max(cr.Y, p.Y)
+				x1 := min(cr.X+cr.W, p.X+p.W)
+				y1 := min(cr.Y+cr.H, p.Y+p.H)
+				cr = types.Rect{X: x0, Y: y0, W: max(x1-x0, 0), H: max(y1-y0, 0)}
+			}
+			clipStack = append(clipStack, cr)
+			if cr.W > 0 && cr.H > 0 {
+				maxX = max(maxX, cr.X+cr.W)
+				maxY = max(maxY, cr.Y+cr.H)
+			}
+		case types.DrawClipPop:
+			if n := len(clipStack); n > 0 {
+				clipStack = clipStack[:n-1]
+			}
+		default:
+			rx, ry := cm.Rect.X+cm.Rect.W, cm.Rect.Y+cm.Rect.H
+			if n := len(clipStack); n > 0 {
+				p := clipStack[n-1]
+				if p.W <= 0 || p.H <= 0 {
+					break
+				}
+				rx = min(rx, p.X+p.W)
+				ry = min(ry, p.Y+p.H)
+			}
+			maxX = max(maxX, rx)
+			maxY = max(maxY, ry)
 		}
 		out = append(out, *cm)
 	}
 	for i := range c.hits {
 		r := c.hits[i].Rect
-		maxX = max(maxX, r.X+r.W)
 		maxY = max(maxY, r.Y+r.H)
 	}
 	bg := types.Color{R: 255, G: 255, B: 255, A: 255}

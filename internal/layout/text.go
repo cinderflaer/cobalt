@@ -128,7 +128,30 @@ func metricsFor(bold, italic, mono bool) *fontMetrics {
 	}
 }
 
+func isZeroWidth(r rune) bool {
+	switch r {
+	case 0x00AD, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF:
+		return true
+	}
+	return false
+}
+
+func isZeroWidthOnly(s string) bool {
+	if s == "" {
+		return true
+	}
+	for _, r := range s {
+		if !isZeroWidth(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *fontMetrics) runeAdvance(r rune) float32 {
+	if isZeroWidth(r) {
+		return 0
+	}
 	if r < 256 {
 		if r < 0 {
 			return 0

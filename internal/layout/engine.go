@@ -276,6 +276,11 @@ func imageURLs(doc *dom.Document, base string, tree *css.StyleTree) []string {
 		if n.Removed || n.Type != dom.ElementNode || i >= len(tree.Styles) {
 			continue
 		}
+		if n.Tag == dom.TagImg {
+			if src := resolveImageSrc(doc, n.ID); src != "" && !isDataURI(src) {
+				raw = append(raw, src)
+			}
+		}
 		if bg := tree.Styles[i].BackgroundImage; bg != "" && !isDataURI(bg) {
 			raw = append(raw, bg)
 		}

@@ -3,28 +3,31 @@ package layout
 import (
 	"github.com/cinderflaer/cobalt/internal/css"
 	"github.com/cinderflaer/cobalt/internal/dom"
+	"github.com/cinderflaer/cobalt/internal/types"
 )
 
 type fitem struct {
-	id     dom.NodeID
-	text   bool
-	cs     *css.ComputedStyle
-	g      geom
-	base   float32 // hypothetical border-box main size (clamped)
-	floor  float32
-	maxM   float32
-	main   float32
-	frozen bool
-	mAuto  int // number of auto margins on the main axis
-	mMain  float32
-	cross  float32 // outer cross size
-	hCross float32 // border-box cross size
-	bo     float32
-	c0, c1 int
-	h0, h1 int
-	res    boxRes
-	align  css.AlignItems
-	pos    float32
+	id      dom.NodeID
+	text    bool
+	textIDs []dom.NodeID
+	cs      *css.ComputedStyle
+	g       geom
+	base    float32 // hypothetical border-box main size (clamped)
+	floor   float32
+	maxM    float32
+	main    float32
+	frozen  bool
+	mAuto   int // number of auto margins on the main axis
+	mMain   float32
+	cross   float32 // outer cross size
+	hCross  float32 // border-box cross size
+	bo      float32
+	c0, c1  int
+	h0, h1  int
+	res     boxRes
+	align   css.AlignItems
+	pos     float32
+	grown   bool
 }
 
 func (c *ctx) shiftRange(c0, c1, h0, h1 int, dx, dy float32) {
@@ -40,6 +43,20 @@ func (c *ctx) shiftRange(c0, c1, h0, h1 int, dx, dy float32) {
 
 func (c *ctx) collectFlexItems(id dom.NodeID, cx, cy, cw float32, parent *css.ComputedStyle) []fitem {
 	var items []fitem
+	var textRun []dom.NodeID
+	firstText := dom.NoNode
+	flushText := func() {
+		if len(textRun) == 0 {
+			return
+		}
+		if firstText != dom.NoNode {
+			ids := make([]dom.NodeID, len(textRun))
+			copy(ids, textRun)
+			items = append(items, fitem{id: firstText, text: true, textIDs: ids, cs: &c.st.Styles[firstText], align: parent.AlignItems})
+		}
+		textRun = textRun[:0]
+		firstText = dom.NoNode
+	}
 	for ch := c.doc.Nodes[id].FirstChild; ch != dom.NoNode; ch = c.doc.Nodes[ch].NextSibling {
 		cn := &c.doc.Nodes[ch]
 		if cn.Removed {
@@ -47,10 +64,10 @@ func (c *ctx) collectFlexItems(id dom.NodeID, cx, cy, cw float32, parent *css.Co
 		}
 		switch cn.Type {
 		case dom.TextNode:
-			if isBlank(cn.Data) {
-				continue
+			textRun = append(textRun, ch)
+			if firstText == dom.NoNode && !isBlank(cn.Data) && !isZeroWidthOnly(cn.Data) {
+				firstText = ch
 			}
-			items = append(items, fitem{id: ch, text: true, cs: &c.st.Styles[ch], align: parent.AlignItems})
 		case dom.ElementNode:
 			if c.skipped(ch) {
 				continue
@@ -60,6 +77,7 @@ func (c *ctx) collectFlexItems(id dom.NodeID, cx, cy, cw float32, parent *css.Co
 				c.abs = append(c.abs, absEntry{id: ch, cont: c.cont, sx: cx, sy: cy})
 				continue
 			}
+			flushText()
 			al := parent.AlignItems
 			if cs.AlignSelf != css.AlignAuto {
 				al = cs.AlignSelf
@@ -67,12 +85,13 @@ func (c *ctx) collectFlexItems(id dom.NodeID, cx, cy, cw float32, parent *css.Co
 			items = append(items, fitem{id: ch, cs: cs, g: c.geomOf(cs, cw), align: al})
 		}
 	}
+	flushText()
 	return items
 }
 
 func (c *ctx) itemIntrinsic(it *fitem) (float32, float32) {
 	if it.text {
-		return textMinMax(c.doc.Nodes[it.id].Data, it.cs)
+		return c.textRunMinMax(it.textIDs)
 	}
 	return c.boxIntrinsic(it.id)
 }
@@ -145,6 +164,9 @@ func (c *ctx) flexRow(cs *css.ComputedStyle, items []fitem, cx, cy, cw, fixedH f
 			base, explicit = max(v, ext), true
 		default:
 			base = mx
+			if mx > 0 {
+				base += 0.5
+			}
 		}
 		it.maxM = 1e9
 		if !it.text {
@@ -160,15 +182,15 @@ func (c *ctx) flexRow(cs *css.ComputedStyle, items []fitem, cx, cy, cw, fixedH f
 		if explicit {
 			it.floor = min(mn, base)
 		}
+		if it.cs.OverflowX != css.OverflowVisible {
+			it.floor = 0
+		}
 		if !it.text && !it.cs.MinWidth.IsAuto() && !it.cs.MinWidth.IsNone() && it.cs.MinWidth.Value != 0 {
 			v := c.res(it.cs.MinWidth, cw, it.cs)
 			if !borderBox {
 				v += ext
 			}
 			it.floor = v
-		}
-		if it.cs.OverflowX != css.OverflowVisible {
-			it.floor = 0
 		}
 		base = min(base, it.maxM)
 		it.base = base
@@ -283,9 +305,39 @@ func (c *ctx) flexRow(cs *css.ComputedStyle, items []fitem, cx, cy, cw, fixedH f
 				dy = maxBo - (it.g.mt + it.bo)
 			case css.AlignStretch:
 				if !it.text && it.cs.Height.IsAuto() && lineCross > it.cross {
+					oldH := it.hCross
 					nh := lineCross - it.g.mt - it.g.mb
 					c.setBoxHeight(it.res.ref, it.cs, nh)
 					it.hCross = nh
+					if tag := c.doc.Nodes[it.id].Tag; tag == dom.TagInput || tag == dom.TagButton || tag == dom.TagSelect {
+						if shiftY := (nh - oldH) / 2; shiftY != 0 {
+							ref := it.res.ref
+							boxEnd := -1
+							if ref.base >= 0 {
+								boxEnd = ref.base + 1 + ref.visCount
+								if ref.clip {
+									boxEnd++
+								}
+							}
+							for k := it.c0; k < it.c1; k++ {
+								if ref.base >= 0 && k >= ref.base && k < boxEnd {
+									continue
+								}
+								cm := &c.cmds[k]
+								if cm.Op == types.DrawClipPush {
+									cm.Rect.H = nh
+									continue
+								}
+								if cm.Op == types.DrawClipPop {
+									continue
+								}
+								cm.Rect.Y += shiftY
+							}
+							for k := it.h0; k < it.h1; k++ {
+								c.hits[k].Rect.H = nh
+							}
+						}
+					}
 				}
 			}
 			if dy != 0 {
@@ -307,7 +359,7 @@ func (c *ctx) flexRow(cs *css.ComputedStyle, items []fitem, cx, cy, cw, fixedH f
 // layoutAt lays the item out with border-box main width w (row) at (x,y).
 func (it *fitem) layoutAt(c *ctx, x, y, w, forceH float32) {
 	if it.text {
-		h := c.layoutInline([]dom.NodeID{it.id}, x, y, w, it.cs)
+		h := c.layoutInline(it.textIDs, x, y, w, it.cs)
 		it.hCross = h
 		it.res = boxRes{h: h, w: w, x: x}
 		it.bo = h
@@ -390,6 +442,12 @@ func (c *ctx) flexColumn(cs *css.ComputedStyle, items []fitem, cx, cy, cw, fixed
 	reverse := cs.FlexDirection == css.FlexColumnReverse
 	gapY := cs.RowGap
 	n := len(items)
+	growCount := 0
+	for i := range items {
+		if !items[i].text && items[i].cs.FlexGrow > 0 {
+			growCount++
+		}
+	}
 	var y float32 = cy
 	for i := range items {
 		it := &items[i]
@@ -419,6 +477,12 @@ func (c *ctx) flexColumn(cs *css.ComputedStyle, items []fitem, cx, cy, cw, fixed
 		} else {
 			o.shrink = true
 		}
+		if fixedH >= 0 && i == n-1 && growCount == 1 && it.cs.FlexGrow > 0 && it.cs.Height.IsAuto() {
+			if remH := fixedH - (y - cy) - g.mt - g.mb; remH > 0 {
+				o.forceH = remH
+				it.grown = true
+			}
+		}
 		it.c0, it.h0 = len(c.cmds), len(c.hits)
 		y += g.mt
 		it.res = c.layoutBox(it.id, cx, y, cw-0, o)
@@ -438,24 +502,38 @@ func (c *ctx) flexColumn(cs *css.ComputedStyle, items []fitem, cx, cy, cw, fixed
 	// vertical distribution
 	if fixedH >= 0 {
 		var used, grow float32
+		autoM := 0
 		for i := range items {
 			used += items[i].main + items[i].g.mt + items[i].g.mb
-			grow += items[i].cs.FlexGrow
+			if !items[i].text && !items[i].grown {
+				grow += items[i].cs.FlexGrow
+			}
+			if !items[i].text {
+				if items[i].g.mtAuto {
+					autoM++
+				}
+				if items[i].g.mbAuto {
+					autoM++
+				}
+			}
 		}
 		used += gapY * float32(n-1)
 		free := fixedH - used
-		var jStart, jBetween float32
+		var jStart, jBetween, autoShare float32
 		if free > 0 && grow > 0 {
 			// stretch growing items
 			for i := range items {
 				it := &items[i]
-				if it.text || it.cs.FlexGrow <= 0 {
+				if it.text || it.grown || it.cs.FlexGrow <= 0 {
 					continue
 				}
 				add := free * it.cs.FlexGrow / grow
 				c.setBoxHeight(it.res.ref, it.cs, it.res.h+add)
 				it.main += add
 			}
+			free = 0
+		} else if free > 0 && autoM > 0 {
+			autoShare = free / float32(autoM)
 			free = 0
 		} else {
 			j := cs.JustifyContent
@@ -481,9 +559,17 @@ func (c *ctx) flexColumn(cs *css.ComputedStyle, items []fitem, cx, cy, cw, fixed
 		fy := cy + jStart
 		for _, oi := range order {
 			it := &items[oi]
-			fy += it.g.mt
+			mt := it.g.mt
+			mb := it.g.mb
+			if !it.text && it.g.mtAuto {
+				mt = autoShare
+			}
+			if !it.text && it.g.mbAuto {
+				mb = autoShare
+			}
+			fy += mt
 			c.placeColumnItem(it, cx, cw, fy, true)
-			fy += it.main + it.g.mb + gapY + jBetween
+			fy += it.main + mb + gapY + jBetween
 		}
 		return fixedH
 	}

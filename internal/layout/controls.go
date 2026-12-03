@@ -168,18 +168,22 @@ func (c *ctx) replacedDims(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, av
 		case "checkbox", "radio":
 			setOuter(14-extW, 14-extH)
 		case "submit", "button", "reset", "image":
-			setOuter(c.buttonContentW(id, n, cs, g), c.buttonContentH(cs, g))
+			setOuter(c.buttonContentW(id, n, cs, g), c.buttonContentH(id, n, cs, g))
 			w = c.clampReplacedW(cs, w, availW, extW, bb, pctOK)
+			h = c.clampReplacedH(cs, h, extH, bb)
 		default:
 			cw := float32(170)
 			if sz, ok := numAttr(c, id, "size"); ok && sz > 0 {
 				cw = sz*7 + 12
 			}
 			setOuter(cw-extW, max(cs.LineHeight+10, 28)-extH)
+			w = c.clampReplacedW(cs, w, availW, extW, bb, pctOK)
+			h = c.clampReplacedH(cs, h, extH, bb)
 		}
 	case dom.TagButton:
-		setOuter(c.buttonContentW(id, n, cs, g), c.buttonContentH(cs, g))
+		setOuter(c.buttonContentW(id, n, cs, g), c.buttonContentH(id, n, cs, g))
 		w = c.clampReplacedW(cs, w, availW, extW, bb, pctOK)
+		h = c.clampReplacedH(cs, h, extH, bb)
 	case dom.TagTextarea:
 		cols, rows := float32(20), float32(2)
 		if v, ok := numAttr(c, id, "cols"); ok && v > 0 {
@@ -189,6 +193,7 @@ func (c *ctx) replacedDims(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, av
 			rows = v
 		}
 		setOuter(cols*7.2+16-extW, rows*cs.LineHeight+12-extH)
+		h = c.clampReplacedH(cs, h, extH, bb)
 	case dom.TagSelect:
 		_, _, mw := c.selectedOption(id)
 		setOuter(max(mw+34, 60)-extW, max(cs.LineHeight+10, 28)-extH)
@@ -198,6 +203,7 @@ func (c *ctx) replacedDims(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, av
 			// Cobalt's 4-sided border and dropdown indicator remain unclipped.
 			w = max(availW-extW, 0)
 		}
+		h = c.clampReplacedH(cs, h, extH, bb)
 	case dom.TagSvg:
 		aw, okW := numAttr(c, id, "width")
 		ah, okH := numAttr(c, id, "height")
@@ -231,6 +237,16 @@ func (c *ctx) replacedDims(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, av
 		default:
 			aw, ah = 32, 32
 		}
+		cw := c.clampReplacedW(cs, aw, availW, extW, bb, pctOK)
+		if cw != aw && !hSet && aw > 0 {
+			ah = cw * ratio
+		}
+		aw = cw
+		ch := c.clampReplacedH(cs, ah, extH, bb)
+		if ch != ah && !wSet && ah > 0 && ratio > 0 {
+			aw = ch / ratio
+		}
+		ah = ch
 		w, h = aw, ah
 	case dom.TagVideo:
 		aw, okW := numAttr(c, id, "width")
@@ -291,8 +307,57 @@ func (c *ctx) clampReplacedW(cs *css.ComputedStyle, w, availW, extW float32, bb 
 	return max(w, 0)
 }
 
+func (c *ctx) clampReplacedH(cs *css.ComputedStyle, h, extH float32, bb bool) float32 {
+	if !cs.MaxHeight.IsNone() && !cs.MaxHeight.IsAuto() && cs.MaxHeight.Unit != css.UnitPercent {
+		mh := c.res(cs.MaxHeight, 0, cs)
+		if bb {
+			mh -= extH
+		}
+		h = min(h, max(mh, 0))
+	}
+	if !cs.MinHeight.IsAuto() && !cs.MinHeight.IsNone() && cs.MinHeight.Unit != css.UnitPercent {
+		mh := c.res(cs.MinHeight, 0, cs)
+		if bb {
+			mh -= extH
+		}
+		h = max(h, mh)
+	}
+	return max(h, 0)
+}
+
+func (c *ctx) findButtonSVG(id dom.NodeID) dom.NodeID {
+	found := dom.NoNode
+	c.doc.Walk(id, func(ch dom.NodeID) bool {
+		if ch == id {
+			return true
+		}
+		cn := &c.doc.Nodes[ch]
+		if cn.Removed || cn.Type != dom.ElementNode {
+			return true
+		}
+		if c.skipped(ch) {
+			return false
+		}
+		if cn.Tag == dom.TagSvg {
+			found = ch
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 func (c *ctx) buttonContentW(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g geom) float32 {
-	tw := measure(c.buttonLabel(id, n), cs.FontSize, cs.FontWeight >= 600, cs.FontItalic, cs.Monospace)
+	label := c.buttonLabel(id, n)
+	if label == "" && n.Tag == dom.TagButton {
+		if svgID := c.findButtonSVG(id); svgID != dom.NoNode {
+			sw, _ := c.replacedDims(svgID, &c.doc.Nodes[svgID], &c.st.Styles[svgID], -1)
+			if sw > 0 {
+				return sw
+			}
+		}
+	}
+	tw := measure(label, cs.FontSize, cs.FontWeight >= 600, cs.FontItalic, cs.Monospace)
 	pad := g.pl + g.pr
 	if pad < 16 {
 		return max(tw+(16-pad), 44-g.bl-g.br-pad)
@@ -300,7 +365,15 @@ func (c *ctx) buttonContentW(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, 
 	return tw
 }
 
-func (c *ctx) buttonContentH(cs *css.ComputedStyle, g geom) float32 {
+func (c *ctx) buttonContentH(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g geom) float32 {
+	if c.buttonLabel(id, n) == "" && n.Tag == dom.TagButton {
+		if svgID := c.findButtonSVG(id); svgID != dom.NoNode {
+			_, sh := c.replacedDims(svgID, &c.doc.Nodes[svgID], &c.st.Styles[svgID], -1)
+			if sh > 0 {
+				return sh
+			}
+		}
+	}
 	if g.pt+g.pb == 0 {
 		return max(cs.LineHeight+10, 28) - g.bt - g.bb
 	}
@@ -458,6 +531,7 @@ func (c *ctx) ctlText(r types.Rect, text string, cs *css.ComputedStyle, col type
 	}
 	textH := renderFontSize(cs.FontSize) * 1.2
 	ty := r.Y + (r.H-textH)/2
+	tcs.LineHeight = textH
 	tcs.TextUnderline, tcs.TextStrikethrough = false, false
 	c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawClipPush, Rect: r})
 	c.emitText(types.Rect{X: tx, Y: ty, W: tw, H: textH}, text, &tcs, false)
@@ -477,19 +551,29 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 	ctlBase := r.H/2 + 0.3*fs
 	switch n.Tag {
 	case dom.TagImg:
+		if c.alpha <= 0 {
+			return base
+		}
 		inner := types.Rect{X: r.X + g.bl + g.pl, Y: r.Y + g.bt + g.pt, W: max(r.W-g.bl-g.br-g.pl-g.pr, 0), H: max(r.H-g.bt-g.bb-g.pt-g.pb, 0)}
-		src := strings.TrimSpace(c.attr(id, "src"))
-		cmd := types.DrawCmd{Op: types.DrawImage, Rect: inner, Radius: cs.BorderRadius, ImageAlt: c.attr(id, "alt"), ImageFit: cs.ObjectFit.String()}
+		src := resolveImageSrc(c.doc, id)
+		alt := c.attr(id, "alt")
+		if src == "" && alt == "" {
+			return base
+		}
+		cmd := types.DrawCmd{Op: types.DrawImage, Rect: inner, Radius: cs.BorderRadius, ImageAlt: alt, ImageFit: cs.ObjectFit.String()}
 		if isDataURI(src) {
-			cmd.ImageBytes = c.decodeDataImage(src, inner.W, inner.H, cs.Color)
+			cmd.ImageBytes = c.decodeDataImage(src, inner.W, inner.H, effectiveSVGColor(cs))
 		} else {
 			cmd.ImageURL = ResolveURL(c.base, src)
 		}
 		c.cmds = append(c.cmds, cmd)
 	case dom.TagSvg:
+		if c.alpha <= 0 {
+			return base
+		}
 		inner := types.Rect{X: r.X + g.bl + g.pl, Y: r.Y + g.bt + g.pt, W: max(r.W-g.bl-g.br-g.pl-g.pr, 0), H: max(r.H-g.bt-g.bb-g.pt-g.pb, 0)}
 		if inner.W >= 0.5 && inner.H >= 0.5 {
-			if png := c.rasterSVG(serializeSVG(c.doc, id), inner.W, inner.H, cs.Color); len(png) > 0 {
+			if png := c.rasterSVG(serializeSVG(c.doc, c.st, id), inner.W, inner.H, effectiveSVGColor(cs)); len(png) > 0 {
 				c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawImage, Rect: inner, ImageBytes: png})
 			}
 		}
@@ -563,7 +647,33 @@ func (c *ctx) paintReplaced(id dom.NodeID, n *dom.Node, cs *css.ComputedStyle, g
 	case dom.TagButton:
 		col := c.controlBox(cs, r, ctlButton, 4, false)
 		label := c.buttonLabel(id, n)
-		c.ctlText(r, label, cs, col, true, true, g)
+		if c.alpha > 0 {
+			if label != "" {
+				c.ctlText(r, label, cs, col, true, true, g)
+			} else if svgID := c.findButtonSVG(id); svgID != dom.NoNode {
+				svgCS := &c.st.Styles[svgID]
+				if svgCS.Visibility == css.VisibilityVisible && svgCS.Opacity > 0 {
+					inW := max(r.W-g.bl-g.br-g.pl-g.pr, 0)
+					inH := max(r.H-g.bt-g.bb-g.pt-g.pb, 0)
+					sw, sh := c.replacedDims(svgID, &c.doc.Nodes[svgID], svgCS, inW)
+					if sw > 0 && sh > 0 && inW > 0 && inH > 0 {
+						if sw > inW {
+							sh = sh * inW / sw
+							sw = inW
+						}
+						if sh > inH {
+							sw = sw * inH / sh
+							sh = inH
+						}
+						ix := r.X + g.bl + g.pl + (inW-sw)/2
+						iy := r.Y + g.bt + g.pt + (inH-sh)/2
+						if png := c.rasterSVG(serializeSVG(c.doc, c.st, svgID), sw, sh, effectiveSVGColor(svgCS)); len(png) > 0 {
+							c.cmds = append(c.cmds, types.DrawCmd{Op: types.DrawImage, Rect: types.Rect{X: ix, Y: iy, W: sw, H: sh}, ImageBytes: png})
+						}
+					}
+				}
+			}
+		}
 		t := strings.ToLower(strings.TrimSpace(c.attr(id, "type")))
 		kind := types.HitButton
 		if (t == "" || t == "submit") && c.inForm(id) {
@@ -638,6 +748,219 @@ func svgViewBox(v string) (w, h float32) {
 		return 0, 0
 	}
 	return w, h
+}
+
+// isPlaceholderDataURI reports whether uri looks like a 1x1 transparent or
+// empty placeholder data URI commonly used for lazy-loaded images.
+func isPlaceholderDataURI(uri string) bool {
+	if !isDataURI(uri) {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(uri))
+	// 1x1 transparent GIF (R0lGODlhAQAB...) or 1x1 PNG (iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB...)
+	if strings.HasPrefix(low, "data:image/gif;base64,r0lgodlhaqab") ||
+		strings.HasPrefix(low, "data:image/png;base64,ivborw0kggoaaaansuheugaaaaeaaaab") {
+		return true
+	}
+	if strings.HasPrefix(low, "data:image/svg+xml") && len(low) < 256 {
+		hasShape := strings.Contains(low, "<path") || strings.Contains(low, "<rect") ||
+			strings.Contains(low, "<circle") || strings.Contains(low, "<polygon") ||
+			strings.Contains(low, "<ellipse") || strings.Contains(low, "<line") ||
+			strings.Contains(low, "<polyline") || strings.Contains(low, "<text") ||
+			strings.Contains(low, "%3cpath") || strings.Contains(low, "%3crect") ||
+			strings.Contains(low, "%3ccircle") || strings.Contains(low, "%3cpolygon")
+		if !hasShape && !strings.Contains(low, ";base64,") {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnsupportedImageFormat(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if semi := strings.IndexByte(low, ';'); semi >= 0 {
+		low = strings.TrimSpace(low[:semi])
+	}
+	switch low {
+	case "image/avif", "image/jxl", "image/heic", "image/heif":
+		return true
+	}
+	path := low
+	if q := strings.IndexAny(path, "?#"); q >= 0 {
+		path = path[:q]
+	}
+	return strings.HasSuffix(path, ".avif") || strings.HasSuffix(path, ".jxl") ||
+		strings.HasSuffix(path, ".heic") || strings.HasSuffix(path, ".heif")
+}
+
+// pickSrcsetURL parses an HTML srcset attribute and selects the best 1x / raster URL.
+func pickSrcsetURL(srcset string) string {
+	type cand struct {
+		url     string
+		density float64 // >0 when x descriptor (or default 1x)
+		width   int     // >0 when w descriptor
+		unsup   bool
+	}
+	var cands []cand
+	s := srcset
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (isWS(s[i]) || s[i] == ',') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		uStart := i
+		for i < len(s) && !isWS(s[i]) {
+			i++
+		}
+		u := s[uStart:i]
+		trailingComma := false
+		if strings.HasSuffix(u, ",") {
+			u = strings.TrimRight(u, ",")
+			trailingComma = true
+		}
+		desc := ""
+		if !trailingComma {
+			for i < len(s) && isWS(s[i]) {
+				i++
+			}
+			dStart := i
+			depth := 0
+			for i < len(s) {
+				if s[i] == '(' {
+					depth++
+				} else if s[i] == ')' && depth > 0 {
+					depth--
+				} else if s[i] == ',' && depth == 0 {
+					break
+				}
+				i++
+			}
+			desc = strings.TrimSpace(s[dStart:i])
+			if i < len(s) && s[i] == ',' {
+				i++
+			}
+		}
+		u = strings.TrimSpace(u)
+		if u == "" || isPlaceholderDataURI(u) {
+			continue
+		}
+		c := cand{url: u, density: 1, unsup: isUnsupportedImageFormat(u)}
+		for _, tok := range strings.Fields(desc) {
+			lt := strings.ToLower(tok)
+			if strings.HasSuffix(lt, "x") {
+				if f, err := strconv.ParseFloat(lt[:len(lt)-1], 64); err == nil && f > 0 {
+					c.density = f
+					c.width = 0
+				}
+			} else if strings.HasSuffix(lt, "w") {
+				if w, err := strconv.Atoi(lt[:len(lt)-1]); err == nil && w > 0 {
+					c.width = w
+					c.density = 0
+				}
+			}
+		}
+		cands = append(cands, c)
+	}
+	if len(cands) == 0 {
+		return ""
+	}
+	bestIdx := 0
+	bestScore := -1e9
+	for idx, c := range cands {
+		score := 0.0
+		if !c.unsup {
+			score += 1000
+		}
+		if c.width > 0 {
+			// Prefer a crisp mid-size raster width around 600px.
+			diff := float64(c.width - 600)
+			if diff < 0 {
+				diff = -diff * 1.5
+			}
+			score += 500 - diff/4
+		} else {
+			// Prefer 1x, then 2x, then closest to 1x.
+			diff := c.density - 1.0
+			if diff < 0 {
+				diff = -diff * 2
+			}
+			score += 500 - diff*100
+		}
+		if score > bestScore {
+			bestScore = score
+			bestIdx = idx
+		}
+	}
+	return cands[bestIdx].url
+}
+
+func pictureSourceSrc(doc *dom.Document, imgID dom.NodeID) string {
+	parent := doc.Nodes[imgID].Parent
+	if parent == dom.NoNode || !strings.EqualFold(doc.TagName(parent), "picture") {
+		return ""
+	}
+	fallback := ""
+	for ch := doc.Nodes[parent].FirstChild; ch != dom.NoNode; ch = doc.Nodes[ch].NextSibling {
+		cn := &doc.Nodes[ch]
+		if cn.Removed || cn.Type != dom.ElementNode || cn.Tag != dom.TagSource {
+			continue
+		}
+		typ := strings.TrimSpace(doc.Attr(ch, "type"))
+		var cand string
+		if ss := strings.TrimSpace(doc.Attr(ch, "srcset")); ss != "" {
+			cand = pickSrcsetURL(ss)
+		}
+		if cand == "" {
+			if ss := strings.TrimSpace(doc.Attr(ch, "data-srcset")); ss != "" {
+				cand = pickSrcsetURL(ss)
+			}
+		}
+		if cand == "" {
+			if s := strings.TrimSpace(doc.Attr(ch, "src")); s != "" && !isPlaceholderDataURI(s) {
+				cand = s
+			}
+		}
+		if cand == "" {
+			continue
+		}
+		if typ != "" && isUnsupportedImageFormat(typ) {
+			if fallback == "" {
+				fallback = cand
+			}
+			continue
+		}
+		return cand
+	}
+	return fallback
+}
+
+// resolveImageSrc resolves the best image source for an <img> element, falling
+// back from empty or 1x1-placeholder src to data-src/data-lazy-src/data-original,
+// srcset, and parent <picture><source srcset>.
+func resolveImageSrc(doc *dom.Document, id dom.NodeID) string {
+	src := strings.TrimSpace(doc.Attr(id, "src"))
+	if src != "" && !isPlaceholderDataURI(src) {
+		return src
+	}
+	for _, attr := range []string{"data-src", "data-lazy-src", "data-original", "data-url"} {
+		if v := strings.TrimSpace(doc.Attr(id, attr)); v != "" && !isPlaceholderDataURI(v) {
+			return v
+		}
+	}
+	for _, attr := range []string{"srcset", "data-srcset"} {
+		if ss := strings.TrimSpace(doc.Attr(id, attr)); ss != "" {
+			if u := pickSrcsetURL(ss); u != "" {
+				return u
+			}
+		}
+	}
+	if u := pictureSourceSrc(doc, id); u != "" {
+		return u
+	}
+	return src
 }
 
 // playURL returns the validated http(s) media URL of a data-cobalt-play

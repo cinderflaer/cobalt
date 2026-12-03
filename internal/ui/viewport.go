@@ -44,6 +44,13 @@ type cachedGradient struct {
 	size image.Point
 }
 
+type hScrollBox struct {
+	pushIdx   int
+	popIdx    int
+	rect      types.Rect
+	maxScroll float32
+}
+
 // ViewportWidget renders a DisplayList and handles page interaction.
 type ViewportWidget struct {
 	imgCache   *ImageCache
@@ -54,6 +61,10 @@ type ViewportWidget struct {
 
 	gradCache map[string]cachedGradient
 	gradOrder []string
+
+	hScroll       map[int]float32
+	hScrollURL    string
+	hScrollCmdLen int
 }
 
 // NewViewportWidget creates a viewport using imgCache for images.
@@ -61,7 +72,64 @@ func NewViewportWidget(imgCache *ImageCache) *ViewportWidget {
 	return &ViewportWidget{
 		imgCache:  imgCache,
 		gradCache: make(map[string]cachedGradient, 16),
+		hScroll:   make(map[int]float32, 8),
 	}
+}
+
+func findHScrollContainers(cmds []types.DrawCmd) []hScrollBox {
+	type frame struct {
+		pushIdx int
+		rect    types.Rect
+		maxX    float32
+	}
+	var stack []frame
+	var out []hScrollBox
+	for i := range cmds {
+		c := &cmds[i]
+		switch c.Op {
+		case types.DrawClipPush:
+			stack = append(stack, frame{pushIdx: i, rect: c.Rect, maxX: c.Rect.X + c.Rect.W})
+		case types.DrawClipPop:
+			if n := len(stack); n > 0 {
+				f := stack[n-1]
+				stack = stack[:n-1]
+				if len(stack) > 0 {
+					childRight := f.rect.X + f.rect.W
+					if f.maxX > childRight {
+						childRight = f.maxX
+					}
+					if childRight > stack[len(stack)-1].maxX {
+						stack[len(stack)-1].maxX = childRight
+					}
+				}
+				if f.rect.W >= 40 && f.rect.H >= 20 && f.maxX > f.rect.X+f.rect.W+4 {
+					out = append(out, hScrollBox{
+						pushIdx:   f.pushIdx,
+						popIdx:    i,
+						rect:      f.rect,
+						maxScroll: f.maxX - (f.rect.X + f.rect.W),
+					})
+				}
+			}
+		default:
+			if n := len(stack); n > 0 {
+				if right := c.Rect.X + c.Rect.W; right > stack[n-1].maxX {
+					stack[n-1].maxX = right
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (v *ViewportWidget) hScrollOffsetAt(boxes []hScrollBox, cx, cy float32) float32 {
+	var off float32
+	for _, b := range boxes {
+		if b.rect.Contains(cx, cy) {
+			off += v.hScroll[b.pushIdx]
+		}
+	}
+	return off
 }
 
 // ClampScroll limits scrollY to [0, contentHeight-viewportHeight].
@@ -171,12 +239,20 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 	if scale <= 0 {
 		scale = 1
 	}
+	vpW := float32(size.X) / scale
 	vpH := float32(size.Y) / scale
 
 	if page.Error != "" {
 		v.layoutError(gtx, th, tab, cb)
 		return layout.Dimensions{Size: size}
 	}
+
+	if v.hScroll == nil || v.hScrollURL != page.URL || v.hScrollCmdLen != len(dl.Commands) {
+		v.hScroll = make(map[int]float32, 8)
+		v.hScrollURL = page.URL
+		v.hScrollCmdLen = len(dl.Commands)
+	}
+	hBoxes := findHScrollContainers(dl.Commands)
 
 	// ---- Events ----
 	if page.FormValues == nil {
@@ -186,6 +262,7 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 	for {
 		ev, ok := gtx.Event(
 			pointer.Filter{Target: v, Kinds: pointer.Move | pointer.Press | pointer.Release | pointer.Scroll | pointer.Leave | pointer.Enter,
+				ScrollX: pointer.ScrollRange{Min: -1 << 20, Max: 1 << 20},
 				ScrollY: pointer.ScrollRange{Min: -1 << 20, Max: 1 << 20}},
 		)
 		if !ok {
@@ -197,17 +274,44 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 		}
 		cx := pe.Position.X/scale + page.ScrollX
 		cy := pe.Position.Y/scale + page.ScrollY
+		hcx := cx + v.hScrollOffsetAt(hBoxes, cx, cy)
 		switch pe.Kind {
 		case pointer.Leave:
 			tab.HoverURL = ""
 			tab.HoverVideoURL = ""
 			v.hoverEdge = false
 		case pointer.Scroll:
-			page.ScrollY += pe.Scroll.Y / scale
+			dx := pe.Scroll.X / scale
+			dy := pe.Scroll.Y / scale
+			if dx == 0 && pe.Modifiers.Contain(key.ModShift) && dy != 0 {
+				dx, dy = dy, 0
+			}
+			if dx != 0 {
+				handled := false
+				for _, b := range hBoxes {
+					if b.rect.Contains(cx, cy) {
+						cur := v.hScroll[b.pushIdx] + dx
+						if cur < 0 {
+							cur = 0
+						} else if cur > b.maxScroll {
+							cur = b.maxScroll
+						}
+						v.hScroll[b.pushIdx] = cur
+						handled = true
+						break
+					}
+				}
+				if !handled && dl.ContentWidth > vpW {
+					page.ScrollX = ClampScroll(page.ScrollX+dx, dl.ContentWidth, vpW)
+				}
+			}
+			if dy != 0 {
+				page.ScrollY += dy
+			}
 			scrolled = true
 		case pointer.Move, pointer.Enter:
 			v.hoverEdge = pe.Position.X > float32(size.X)-24*scale
-			if r := HitTest(dl.HitRegions, cx, cy); r != nil {
+			if r := HitTest(dl.HitRegions, hcx, cy); r != nil {
 				switch r.Kind {
 				case types.HitLink:
 					tab.HoverURL = r.Href
@@ -226,7 +330,7 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 			invalidate()
 		case pointer.Press:
 			gtx.Execute(key.FocusCmd{Tag: v})
-			r := HitTest(dl.HitRegions, cx, cy)
+			r := HitTest(dl.HitRegions, hcx, cy)
 			if r == nil {
 				page.FocusedInputID = ""
 				break
@@ -360,9 +464,7 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 		invalidate()
 	}
 	page.ScrollY = ClampScroll(page.ScrollY, dl.ContentHeight, vpH)
-	if page.ScrollX < 0 {
-		page.ScrollX = 0
-	}
+	page.ScrollX = ClampScroll(page.ScrollX, dl.ContentWidth, vpW)
 
 	// Register input area and cursor.
 	area := clip.Rect(image.Rectangle{Max: size}).Push(ops)
@@ -386,16 +488,18 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 	paint.Fill(ops, bg)
 
 	var stacks []clip.Stack
+	var hScrollStack []float32
+	var activeHX float32
 	defer func() {
 		for i := len(stacks) - 1; i >= 0; i-- {
 			stacks[i].Pop()
 		}
 	}()
 	px := func(f float32) int { return int(f*scale + 0.5) }
-	toRect := func(r types.Rect) image.Rectangle {
-		x0 := px(r.X - page.ScrollX)
+	toRectOff := func(r types.Rect, hx float32) image.Rectangle {
+		x0 := px(r.X - page.ScrollX - hx)
 		y0 := px(r.Y - page.ScrollY)
-		x1 := px(r.X + r.W - page.ScrollX)
+		x1 := px(r.X + r.W - page.ScrollX - hx)
 		y1 := px(r.Y + r.H - page.ScrollY)
 		if x1 <= x0 && r.W > 0 {
 			x1 = x0 + 1
@@ -405,18 +509,28 @@ func (v *ViewportWidget) Layout(gtx layout.Context, th *UITheme, tab *Tab, cb Vi
 		}
 		return image.Rect(x0, y0, x1, y1)
 	}
+	toRect := func(r types.Rect) image.Rectangle {
+		return toRectOff(r, activeHX)
+	}
 	top, bot := page.ScrollY-96, page.ScrollY+vpH+96
 
 	for i := range dl.Commands {
 		cmd := &dl.Commands[i]
 		switch cmd.Op {
 		case types.DrawClipPush:
-			stacks = append(stacks, clip.Rect(toRect(cmd.Rect)).Push(ops))
+			stacks = append(stacks, clip.Rect(toRectOff(cmd.Rect, activeHX)).Push(ops))
+			off := v.hScroll[i]
+			hScrollStack = append(hScrollStack, off)
+			activeHX += off
 			continue
 		case types.DrawClipPop:
 			if n := len(stacks); n > 0 {
 				stacks[n-1].Pop()
 				stacks = stacks[:n-1]
+			}
+			if n := len(hScrollStack); n > 0 {
+				activeHX -= hScrollStack[n-1]
+				hScrollStack = hScrollStack[:n-1]
 			}
 			continue
 		}
@@ -655,6 +769,16 @@ func (v *ViewportWidget) drawLabelEx(gtx layout.Context, th *UITheme, s string, 
 	return widget.Label{Alignment: align, MaxLines: maxLines}.Layout(g, th.Shaper, fnt, unit.Sp(spPx), s, cm)
 }
 
+// textHalfLeadingOffset returns the vertical CSS half-leading offset (in dp)
+// needed to center a single line of glyphs within its CSS line-height box.
+func textHalfLeadingOffset(lineH, fontSize float32) float32 {
+	glyphH := fontSize * 1.2
+	if lineH > glyphH {
+		return (lineH - glyphH) / 2
+	}
+	return 0
+}
+
 func (v *ViewportWidget) drawText(gtx layout.Context, th *UITheme, cmd *types.DrawCmd, r image.Rectangle, scale float32) {
 	st := cmd.Style
 	size := st.FontSize
@@ -677,6 +801,13 @@ func (v *ViewportWidget) drawText(gtx layout.Context, th *UITheme, cmd *types.Dr
 	if !strings.Contains(cmd.Text, "\n") {
 		// Layout engine already line-breaks text runs; avoid spurious double-wrapping when Gio font metrics are slightly wider.
 		maxLines = 1
+		lineH := cmd.Rect.H
+		if lineH <= 0 {
+			lineH = st.LineHeight
+		}
+		if off := textHalfLeadingOffset(lineH, size); off > 0 {
+			rr.Min.Y += int(math.Round(float64(off * scale)))
+		}
 		if al == text.Start {
 			rr.Max.X = rr.Min.X + int(scale*4000)
 		} else if rr.Dx() < 4 {
@@ -695,11 +826,11 @@ func (v *ViewportWidget) drawText(gtx layout.Context, th *UITheme, cmd *types.Dr
 		lineH = dims.Size.Y
 	}
 	if st.Underline {
-		y := r.Min.Y + lineH - maxInt(1, int(scale))
+		y := rr.Min.Y + lineH - maxInt(1, int(scale))
 		FillRect(gtx.Ops, image.Rect(r.Min.X, y, r.Min.X+lineW, y+maxInt(1, int(scale))), col)
 	}
 	if st.Strikethrough {
-		y := r.Min.Y + lineH/2
+		y := rr.Min.Y + lineH/2
 		FillRect(gtx.Ops, image.Rect(r.Min.X, y, r.Min.X+lineW, y+maxInt(1, int(scale))), col)
 	}
 }
@@ -1094,10 +1225,24 @@ func (v *ViewportWidget) drawImage(gtx layout.Context, th *UITheme, cmd *types.D
 		}
 		return
 	}
-	StrokeRRect(gtx.Ops, r, 2, 1, color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0x60})
-	if cmd.ImageAlt != "" {
+	if r.Dx() <= 0 || r.Dy() <= 0 {
+		return
+	}
+	rad := int(math.Round(float64(cmd.Radius * scale)))
+	if rad <= 0 {
+		rad = int(math.Round(float64(4 * scale)))
+	}
+	rad = minInt(rad, minInt(r.Dx(), r.Dy())/2)
+	FillRRect(gtx.Ops, r, rad, color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0x18})
+	StrokeRRect(gtx.Ops, r, rad, 1, color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0x38})
+	if cmd.ImageAlt != "" && r.Dx() >= int(80*scale) && r.Dy() >= int(28*scale) {
 		defer clip.Rect(r).Push(gtx.Ops).Pop()
-		v.drawLabel(gtx, th, cmd.ImageAlt, 12, 400, false, false, color.NRGBA{R: 0x64, G: 0x74, B: 0x8B, A: 0xFF}, text.Start, r.Inset(int(4*scale)))
+		const altSize = float32(11)
+		altH := int(math.Round(float64(altSize * 1.2 * scale)))
+		padX := int(6 * scale)
+		ty := r.Min.Y + maxInt(0, (r.Dy()-altH)/2)
+		altRect := image.Rect(r.Min.X+padX, ty, r.Max.X-padX, r.Max.Y)
+		v.drawLabelEx(gtx, th, cmd.ImageAlt, altSize, 400, false, false, color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xC8}, text.Middle, altRect, 1)
 	}
 }
 

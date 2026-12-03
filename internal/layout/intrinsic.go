@@ -37,6 +37,10 @@ func textMinMax(s string, cs *css.ComputedStyle) (mn, mx float32) {
 		for j < len(s) && !isWS(s[j]) {
 			j++
 		}
+		if isZeroWidthOnly(s[i:j]) {
+			i = j
+			continue
+		}
 		w := measure(s[i:j], fs, bold, italic, mono)
 		mn = max(mn, w)
 		if !first {
@@ -47,6 +51,64 @@ func textMinMax(s string, cs *css.ComputedStyle) (mn, mx float32) {
 		i = j
 	}
 	if cs.WhiteSpace == css.WhiteSpaceNowrap {
+		mn = mx
+	}
+	return
+}
+
+// textRunMinMax returns the min-content and max-content widths of a contiguous
+// run of sibling text nodes (e.g., separated only by HTML comments inside a flex container).
+func (c *ctx) textRunMinMax(ids []dom.NodeID) (mn, mx float32) {
+	if len(ids) == 1 {
+		id := ids[0]
+		return textMinMax(c.doc.Nodes[id].Data, &c.st.Styles[id])
+	}
+	first := true
+	pendSpace := false
+	var lastSP float32
+	for _, id := range ids {
+		s := c.doc.Nodes[id].Data
+		cs := &c.st.Styles[id]
+		fs, bold, italic, mono := cs.FontSize, cs.FontWeight >= 600, cs.FontItalic, cs.Monospace
+		if cs.WhiteSpace == css.WhiteSpacePre || cs.WhiteSpace == css.WhiteSpacePreWrap {
+			tmn, tmx := textMinMax(s, cs)
+			mn = max(mn, tmn)
+			mx += tmx
+			first = false
+			pendSpace = false
+			continue
+		}
+		sp := spaceWidth(fs, bold, italic, mono)
+		i := 0
+		for i < len(s) {
+			if isWS(s[i]) {
+				if !first {
+					pendSpace = true
+					lastSP = sp
+				}
+				i++
+				continue
+			}
+			j := i
+			for j < len(s) && !isWS(s[j]) {
+				j++
+			}
+			if isZeroWidthOnly(s[i:j]) {
+				i = j
+				continue
+			}
+			w := measure(s[i:j], fs, bold, italic, mono)
+			mn = max(mn, w)
+			if !first && pendSpace {
+				mx += lastSP
+			}
+			mx += w
+			first = false
+			pendSpace = false
+			i = j
+		}
+	}
+	if len(ids) > 0 && c.st.Styles[ids[0]].WhiteSpace == css.WhiteSpaceNowrap {
 		mn = mx
 	}
 	return
@@ -187,28 +249,51 @@ func (c *ctx) flexIntrinsic(id dom.NodeID, cs *css.ComputedStyle) (float32, floa
 	col := cs.FlexDirection == css.FlexColumn || cs.FlexDirection == css.FlexColumnReverse
 	var mnT, mxT, mnM, mxM float32
 	n := 0
+	var textRun []dom.NodeID
+	hasNonBlank := false
+	flushText := func() {
+		if len(textRun) == 0 {
+			return
+		}
+		if hasNonBlank {
+			mn, mx := c.textRunMinMax(textRun)
+			if mx > 0 {
+				n++
+				mnT += mn
+				mxT += mx
+				mnM = max(mnM, mn)
+				mxM = max(mxM, mx)
+			}
+		}
+		textRun = textRun[:0]
+		hasNonBlank = false
+	}
 	for ch := c.doc.Nodes[id].FirstChild; ch != dom.NoNode; ch = c.doc.Nodes[ch].NextSibling {
 		cn := &c.doc.Nodes[ch]
-		var mn, mx float32
+		if cn.Removed {
+			continue
+		}
 		if cn.Type == dom.TextNode {
-			if isBlank(cn.Data) || cn.Removed {
-				continue
+			textRun = append(textRun, ch)
+			if !isBlank(cn.Data) {
+				hasNonBlank = true
 			}
-			mn, mx = textMinMax(cn.Data, &c.st.Styles[ch])
-		} else if cn.Type == dom.ElementNode {
+			continue
+		}
+		if cn.Type == dom.ElementNode {
 			if c.skipped(ch) || outOfFlow(&c.st.Styles[ch]) {
 				continue
 			}
-			mn, mx = c.outerIntrinsic(ch)
-		} else {
-			continue
+			flushText()
+			mn, mx := c.outerIntrinsic(ch)
+			n++
+			mnT += mn
+			mxT += mx
+			mnM = max(mnM, mn)
+			mxM = max(mxM, mx)
 		}
-		n++
-		mnT += mn
-		mxT += mx
-		mnM = max(mnM, mn)
-		mxM = max(mxM, mx)
 	}
+	flushText()
 	if col {
 		return mnM, mxM
 	}

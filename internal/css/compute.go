@@ -187,6 +187,16 @@ type ComputedStyle struct {
 	Clear        Clear
 	ObjectFit    ObjectFit
 	TextOverflow TextOverflow
+	LineClamp    int // >0 when -webkit-line-clamp or line-clamp is active
+
+	Fill          types.Color
+	FillSet       bool
+	FillNone      bool
+	FillCurrent   bool
+	Stroke        types.Color
+	StrokeSet     bool
+	StrokeNone    bool
+	StrokeCurrent bool
 
 	// internal cascade state
 	lhFactor, lhAbs float32
@@ -317,6 +327,8 @@ func (c *computer) computeElement(id dom.NodeID, n *dom.Node, parent *ComputedSt
 	cs.lhFactor, cs.lhAbs = parent.lhFactor, parent.lhAbs
 	cs.TextAlign, cs.TextUnderline, cs.TextStrikethrough = parent.TextAlign, parent.TextUnderline, parent.TextStrikethrough
 	cs.ListStyleType = parent.ListStyleType
+	cs.Fill, cs.FillSet, cs.FillNone, cs.FillCurrent = parent.Fill, parent.FillSet, parent.FillNone, parent.FillCurrent
+	cs.Stroke, cs.StrokeSet, cs.StrokeNone, cs.StrokeCurrent = parent.Stroke, parent.StrokeSet, parent.StrokeNone, parent.StrokeCurrent
 
 	c.matched = c.ua.collect(c.doc, id, c.matched[:0])
 	c.matched = c.auth.collect(c.doc, id, c.matched)
@@ -494,6 +506,12 @@ func (c *computer) finish(cs *ComputedStyle) {
 	} else {
 		cs.LineHeight = cs.lhFactor * cs.FontSize
 	}
+	if cs.FillCurrent {
+		cs.Fill = cs.Color
+	}
+	if cs.StrokeCurrent {
+		cs.Stroke = cs.Color
+	}
 	cs.HasBackground = cs.BackgroundColor.A > 0 || cs.BackgroundImage != "" || cs.BackgroundGradient != nil
 	if cs.Position == PositionAbsolute || cs.Position == PositionFixed {
 		cs.Float = FloatNone
@@ -523,7 +541,7 @@ func (c *computer) lenPx(l Length, fs float32) float32 {
 func isInheritedProp(p string) bool {
 	switch p {
 	case "color", "font-family", "font-size", "font-weight", "font-style", "line-height", "text-align",
-		"white-space", "visibility", "list-style-type", "text-decoration-line":
+		"white-space", "visibility", "list-style-type", "text-decoration-line", "fill", "stroke":
 		return true
 	}
 	return false
@@ -662,6 +680,12 @@ func copyProp(dst, src *ComputedStyle, p string) {
 		dst.ObjectFit = src.ObjectFit
 	case "text-overflow":
 		dst.TextOverflow = src.TextOverflow
+	case "-webkit-line-clamp", "line-clamp":
+		dst.LineClamp = src.LineClamp
+	case "fill":
+		dst.Fill, dst.FillSet, dst.FillNone, dst.FillCurrent = src.Fill, src.FillSet, src.FillNone, src.FillCurrent
+	case "stroke":
+		dst.Stroke, dst.StrokeSet, dst.StrokeNone, dst.StrokeCurrent = src.Stroke, src.StrokeSet, src.StrokeNone, src.StrokeCurrent
 	default:
 		if rest, ok := strings.CutPrefix(p, "border-"); ok {
 			side, kind, _ := strings.Cut(rest, "-")
@@ -734,7 +758,7 @@ func (c *computer) apply(cs, parent *ComputedStyle, prop, val string) {
 	switch prop {
 	case "display":
 		switch lv {
-		case "block", "flow-root", "table-caption":
+		case "block", "flow-root", "table-caption", "-webkit-box", "-moz-box":
 			cs.Display = DisplayBlock
 		case "grid":
 			cs.Display = DisplayGrid
@@ -825,6 +849,28 @@ func (c *computer) apply(cs, parent *ComputedStyle, prop, val string) {
 			cs.Color = parent.Color
 		} else if col, ok := ParseColor(v); ok {
 			cs.Color = col
+		}
+	case "fill":
+		if lv == "none" {
+			cs.Fill, cs.FillSet, cs.FillNone, cs.FillCurrent = types.Color{}, false, true, false
+		} else if IsCurrentColor(v) {
+			cs.Fill, cs.FillSet, cs.FillNone, cs.FillCurrent = cs.Color, true, false, true
+		} else if col, ok := ParseColor(v); ok {
+			cs.Fill, cs.FillSet, cs.FillNone, cs.FillCurrent = col, true, false, false
+		}
+	case "stroke":
+		if lv == "none" {
+			cs.Stroke, cs.StrokeSet, cs.StrokeNone, cs.StrokeCurrent = types.Color{}, false, true, false
+		} else if IsCurrentColor(v) {
+			cs.Stroke, cs.StrokeSet, cs.StrokeNone, cs.StrokeCurrent = cs.Color, true, false, true
+		} else if col, ok := ParseColor(v); ok {
+			cs.Stroke, cs.StrokeSet, cs.StrokeNone, cs.StrokeCurrent = col, true, false, false
+		}
+	case "-webkit-line-clamp", "line-clamp":
+		if lv == "none" {
+			cs.LineClamp = 0
+		} else if n, err := strconv.Atoi(lv); err == nil && n > 0 {
+			cs.LineClamp = n
 		}
 	case "background-color":
 		if col, ok := c.colorVal(cs, v); ok {

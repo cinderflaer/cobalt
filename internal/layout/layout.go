@@ -27,10 +27,11 @@ func (m *margins) merge(o margins) { m.add(o.pos); m.add(o.neg) }
 func (m margins) sum() float32     { return m.pos + m.neg }
 
 type geom struct {
-	ml, mr, mt, mb float32
-	pl, pr, pt, pb float32
-	bl, br, bt, bb float32
-	mlAuto, mrAuto bool
+	ml, mr, mt, mb         float32
+	pl, pr, pt, pb         float32
+	bl, br, bt, bb         float32
+	mlAuto, mrAuto         bool
+	mtAuto, mbAuto         bool
 }
 
 type boxRef struct {
@@ -116,6 +117,7 @@ func (c *ctx) geomOf(cs *css.ComputedStyle, cont float32) geom {
 		pl: max(r(cs.PaddingLeft), 0), pr: max(r(cs.PaddingRight), 0), pt: max(r(cs.PaddingTop), 0), pb: max(r(cs.PaddingBottom), 0),
 		bl: cs.BorderLeftWidth, br: cs.BorderRightWidth, bt: cs.BorderTopWidth, bb: cs.BorderBottomWidth,
 		mlAuto: cs.MarginLeft.IsAuto(), mrAuto: cs.MarginRight.IsAuto(),
+		mtAuto: cs.MarginTop.IsAuto(), mbAuto: cs.MarginBottom.IsAuto(),
 	}
 	return g
 }
