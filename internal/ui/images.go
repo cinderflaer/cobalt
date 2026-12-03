@@ -30,14 +30,29 @@ const (
 	maxImagePixels     = 16 << 20 // 16 Mpx (~64 MiB RGBA)
 	maxCacheBytes      = 256 << 20
 	maxFailedEntries   = 4096
-	maxInflightImages  = 16
+	maxInflightImages  = 32
 
 	// ICO-specific security limits.
 	maxICOEntries   = 64
 	maxICODimension = 512
 )
 
+// defaultSVGColor is a neutral mid-tone used only when a standalone SVG (fetched via
+// URL or data: URI without CSS color context) omits explicit fill colors or uses currentColor.
+// Visible on both dark and light page backgrounds while preserving all explicit SVG fills.
+var defaultSVGColor = types.Color{R: 0x94, G: 0xa3, B: 0xb8, A: 255}
+
 var pngSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+// normalizeImageURL trims whitespace and upgrades protocol-relative URLs ("//host/path")
+// to "https://host/path". Other URLs (including data: URIs) are returned trimmed.
+func normalizeImageURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "//") {
+		return "https:" + s
+	}
+	return s
+}
 
 // isICO reports whether data starts with the standard Windows ICO magic (00 00 01 00).
 func isICO(data []byte) bool {
@@ -52,8 +67,8 @@ func looksLikeSVG(data []byte) bool {
 		return false
 	}
 	probeLen := len(trimmed)
-	if probeLen > 1024 {
-		probeLen = 1024
+	if probeLen > 4096 {
+		probeLen = 4096
 	}
 	probe := strings.ToLower(string(trimmed[:probeLen]))
 	if strings.HasPrefix(probe, "<svg") && (len(probe) == 4 || probe[4] == ' ' || probe[4] == '>' || probe[4] == '/' || probe[4] == '\t' || probe[4] == '\n' || probe[4] == '\r') {
@@ -78,7 +93,7 @@ func decodeBounded(data []byte) (image.Image, error) {
 		return decodeICOBounded(data)
 	}
 	if looksLikeSVG(data) {
-		pngBytes, _, _, err := svg.RasterizeSVG(data, 0, 0, types.Color{R: 0x11, G: 0x18, B: 0x27, A: 255})
+		pngBytes, _, _, err := svg.RasterizeSVG(data, 0, 0, defaultSVGColor)
 		if err != nil {
 			return nil, err
 		}
@@ -513,6 +528,7 @@ func (c *ImageCache) DecodeBytes(key string, data []byte) (paint.ImageOp, image.
 }
 
 func (c *ImageCache) fetchAndDecode(ctx context.Context, imgURL string) (cachedImage, bool) {
+	imgURL = normalizeImageURL(imgURL)
 	if !IsWebURL(imgURL) || c.net == nil {
 		return cachedImage{}, false
 	}
@@ -524,7 +540,7 @@ func (c *ImageCache) fetchAndDecode(ctx context.Context, imgURL string) (cachedI
 	resp, err := c.net.Fetch(fctx, &types.FetchRequest{
 		URL:           imgURL,
 		Method:        "GET",
-		Accept:        "image/avif,image/webp,image/png,image/svg+xml,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/*;q=0.8,*/*;q=0.5",
+		Accept:        "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/x-icon,image/vnd.microsoft.icon,*/*;q=0.8",
 		IsSubresource: true,
 		Timeout:       8 * time.Second,
 	})
@@ -540,51 +556,51 @@ func (c *ImageCache) fetchAndDecode(ctx context.Context, imgURL string) (cachedI
 
 // GetOrFetch returns a cached image or starts an async fetch.
 func (c *ImageCache) GetOrFetch(ctx context.Context, imgURL string) (paint.ImageOp, image.Point, bool) {
-	if ci, ok := c.lookup(imgURL); ok {
+	normalized := normalizeImageURL(imgURL)
+	if ci, ok := c.lookup(normalized); ok {
 		return ci.op, ci.size, true
 	}
 	// Support inline data:image/* (including data:image/svg+xml) URIs synchronously without network I/O.
-	trimmed := strings.TrimSpace(imgURL)
-	if len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:") {
+	if len(normalized) >= 5 && strings.EqualFold(normalized[:5], "data:") {
 		c.mu.Lock()
-		bad := c.failed[imgURL]
+		bad := c.failed[normalized]
 		c.mu.Unlock()
 		if bad {
 			return paint.ImageOp{}, image.Point{}, false
 		}
-		if decoded, ok := svg.DecodeDataURIImage(trimmed, 0, 0, types.Color{R: 0x11, G: 0x18, B: 0x27, A: 255}); ok {
+		if decoded, ok := svg.DecodeDataURIImage(normalized, 0, 0, defaultSVGColor); ok {
 			if img, err := decodeBounded(decoded); err == nil {
 				ci := cachedImage{op: paint.NewImageOp(img), size: img.Bounds().Size()}
-				c.store(imgURL, ci)
+				c.store(normalized, ci)
 				return ci.op, ci.size, true
 			}
 		}
 		c.mu.Lock()
-		c.markFailedLocked(imgURL)
+		c.markFailedLocked(normalized)
 		c.mu.Unlock()
 		return paint.ImageOp{}, image.Point{}, false
 	}
 	// Subresources may only be fetched over http(s): never cobalt://, file:, javascript:.
-	if !IsWebURL(imgURL) {
+	if !IsWebURL(normalized) {
 		return paint.ImageOp{}, image.Point{}, false
 	}
 	c.mu.Lock()
-	if imgURL == "" || c.net == nil || c.inflight[imgURL] || c.failed[imgURL] || len(c.inflight) >= maxInflightImages {
+	if normalized == "" || c.net == nil || c.inflight[normalized] || c.failed[normalized] || len(c.inflight) >= maxInflightImages {
 		c.mu.Unlock()
 		return paint.ImageOp{}, image.Point{}, false
 	}
-	c.inflight[imgURL] = true
+	c.inflight[normalized] = true
 	c.mu.Unlock()
 
 	go func() {
-		ci, ok := c.fetchAndDecode(ctx, imgURL)
+		ci, ok := c.fetchAndDecode(ctx, normalized)
 		if ok {
-			c.store(imgURL, ci)
+			c.store(normalized, ci)
 		}
 		c.mu.Lock()
-		delete(c.inflight, imgURL)
+		delete(c.inflight, normalized)
 		if !ok {
-			c.markFailedLocked(imgURL)
+			c.markFailedLocked(normalized)
 		}
 		c.mu.Unlock()
 		if c.onReady != nil {
@@ -603,8 +619,9 @@ func (c *ImageCache) GetOrFetchFavicon(ctx context.Context, faviconURL, pageURL 
 	}
 	primary := ""
 	fallback := OriginFaviconURL(pageURL)
-	if IsWebURL(faviconURL) {
-		primary = strings.TrimSpace(faviconURL)
+	normFav := normalizeImageURL(faviconURL)
+	if IsWebURL(normFav) {
+		primary = normFav
 		if fallback == primary {
 			fallback = ""
 		}

@@ -4,15 +4,18 @@ package svg
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"  // register GIF decoder
 	_ "image/jpeg" // register JPEG decoder
 	"image/png"
+	"io"
 	"math"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/cinderflaer/cobalt/internal/types"
@@ -22,26 +25,37 @@ import (
 )
 
 const (
-	maxSVGBytes     = 2 * 1024 * 1024
-	maxURIBytes     = 3 * 1024 * 1024
-	maxPayloadBytes = 2 * 1024 * 1024
-	maxDim          = 1024
-	defaultDim      = 32
-	maxRasterPixels = 64 * 1024 * 1024
+	maxSVGBytes      = 2 * 1024 * 1024
+	maxURIBytes      = 3 * 1024 * 1024
+	maxPayloadBytes  = 2 * 1024 * 1024
+	maxDim           = 1024
+	defaultDim       = 32
+	maxRasterPixels  = 64 * 1024 * 1024
+	maxUseDepth      = 4
+	maxUseExpansions = 64
+	svgNS            = "http://www.w3.org/2000/svg"
+	xlinkNS          = "http://www.w3.org/1999/xlink"
 )
 
 var (
 	reEntity    = regexp.MustCompile(`(?i)<!ENTITY`)
 	reDoctype   = regexp.MustCompile(`(?is)<!DOCTYPE[^>]*`)
 	reDoctypeKw = regexp.MustCompile(`(?i)\b(SYSTEM|PUBLIC)\b|\[`)
-	reBadTag    = regexp.MustCompile(`(?i)<\s*(image|feimage|use)[\s/>]`)
+	reBadTag    = regexp.MustCompile(`(?i)<\s*(image|feimage)[\s/>]`)
+	reUseTag    = regexp.MustCompile(`(?i)<\s*use[\s/>]`)
+	reUseElem   = regexp.MustCompile(`(?is)<\s*use\b[^>]*>`)
 	reHref      = regexp.MustCompile(`(?i)\b(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))`)
 	reScript    = regexp.MustCompile(`(?is)<script\b[^>]*/>|<script\b.*?</script\s*>`)
 	reForeign   = regexp.MustCompile(`(?is)<foreignObject\b[^>]*/>|<foreignObject\b.*?</foreignObject\s*>`)
 	reCurrent   = regexp.MustCompile(`(?i)currentcolor`)
-	reSVGTag    = regexp.MustCompile(`(?i)<svg\b[^>]*>`)
+	reCSSVar    = regexp.MustCompile(`(?i)var\(\s*--[a-zA-Z0-9_-]+(?:\s*,\s*([^)]+))?\s*\)`)
+	reSVGTag    = regexp.MustCompile(`(?is)<svg\b[^>]*>`)
 	reXmlns     = regexp.MustCompile(`(?i)\sxmlns\s*=`)
+	reAttrFill  = regexp.MustCompile(`(?i)\sfill\s*=`)
+	reStyleFill = regexp.MustCompile(`(?i)style\s*=\s*(?:"[^"]*(?:^|[;\s])fill\s*:[^"]*"|'[^']*(?:^|[;\s])fill\s*:[^']*')`)
 	reSVGOpen   = regexp.MustCompile(`(?i)<svg\b`)
+	reDefsBlock = regexp.MustCompile(`(?is)<defs\b[^>]*>.*?</defs\s*>`)
+	rePARAttr   = regexp.MustCompile(`(?i)\spreserveAspectRatio\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))`)
 )
 
 // normalizations maps lowercase HTML5-serialized names to SVG camelCase.
@@ -80,6 +94,15 @@ func hexColor(c types.Color) string {
 	return fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B)
 }
 
+func firstSubmatch(m []string) string {
+	for i := 1; i < len(m); i++ {
+		if m[i] != "" {
+			return m[i]
+		}
+	}
+	return ""
+}
+
 // validate applies security rejections to raw SVG bytes.
 func validate(s string) error {
 	if reEntity.MatchString(s) {
@@ -91,21 +114,26 @@ func validate(s string) error {
 		}
 	}
 	if reBadTag.MatchString(s) {
-		return errors.New("svg: image/use elements are not allowed")
+		return errors.New("svg: image elements are not allowed")
 	}
 	for _, m := range reHref.FindAllStringSubmatch(s, -1) {
-		v := m[1]
-		if v == "" {
-			v = m[2]
-		}
-		if v == "" {
-			v = m[3]
-		}
-		v = strings.TrimSpace(v)
+		v := strings.TrimSpace(firstSubmatch(m))
 		if v == "" || strings.HasPrefix(v, "#") {
 			continue
 		}
 		return errors.New("svg: non-fragment href not allowed")
+	}
+	if reUseTag.MatchString(s) {
+		for _, elem := range reUseElem.FindAllString(s, -1) {
+			m := reHref.FindStringSubmatch(elem)
+			if m == nil {
+				return errors.New("svg: use element requires internal fragment href")
+			}
+			v := strings.TrimSpace(firstSubmatch(m))
+			if !strings.HasPrefix(v, "#") || len(v) < 2 {
+				return errors.New("svg: use element requires internal fragment href")
+			}
+		}
 	}
 	return nil
 }
@@ -113,19 +141,487 @@ func validate(s string) error {
 func preprocess(s string, cc types.Color) string {
 	s = reScript.ReplaceAllString(s, "")
 	s = reForeign.ReplaceAllString(s, "")
-	s = reCurrent.ReplaceAllString(s, hexColor(cc))
+	ccHex := hexColor(cc)
+	s = reCurrent.ReplaceAllString(s, ccHex)
+	fallbackVar := "#888888"
+	if cc.A > 0 {
+		fallbackVar = ccHex
+	}
+	s = reCSSVar.ReplaceAllStringFunc(s, func(match string) string {
+		m := reCSSVar.FindStringSubmatch(match)
+		if len(m) > 1 {
+			fb := strings.TrimSpace(m[1])
+			if fb != "" && !strings.HasPrefix(strings.ToLower(fb), "var(") {
+				return fb
+			}
+		}
+		return fallbackVar
+	})
 	for _, n := range normalizers {
 		s = n.re.ReplaceAllString(s, n.repl)
 	}
 	if loc := reSVGTag.FindStringIndex(s); loc != nil {
 		tag := s[loc[0]:loc[1]]
+		modified := false
 		if !reXmlns.MatchString(tag) {
 			ins := reSVGOpen.FindStringIndex(tag)
 			tag = tag[:ins[1]] + ` xmlns="http://www.w3.org/2000/svg"` + tag[ins[1]:]
+			modified = true
+		}
+		// Inject implicit fill from currentColor on root <svg> when no explicit fill is set,
+		// so monochrome icons without fill attributes inherit foreground color instead of black.
+		if cc.A > 0 && !reAttrFill.MatchString(tag) && !reStyleFill.MatchString(tag) {
+			ins := reSVGOpen.FindStringIndex(tag)
+			tag = tag[:ins[1]] + ` fill="` + ccHex + `"` + tag[ins[1]:]
+			modified = true
+		}
+		if modified {
 			s = s[:loc[0]] + tag + s[loc[1]:]
 		}
 	}
+	// Hoist <defs>...</defs> blocks immediately after the opening root <svg> tag.
+	// oksvg parses in a single forward pass, so trailing <defs> (common in SVGO/Figma output
+	// such as Brave's logos) otherwise fails with "cannot read color string url(#a)".
+	if loc := reSVGTag.FindStringIndex(s); loc != nil {
+		rootTag := s[loc[0]:loc[1]]
+		if !strings.HasSuffix(strings.TrimSpace(rootTag), "/>") {
+			afterRoot := s[loc[1]:]
+			defsBlocks := reDefsBlock.FindAllString(afterRoot, -1)
+			if len(defsBlocks) > 0 {
+				stripped := reDefsBlock.ReplaceAllString(afterRoot, "")
+				s = s[:loc[1]] + strings.Join(defsBlocks, "") + stripped
+			}
+		}
+	}
 	return s
+}
+
+// ---------------------------------------------------------------- Bounded internal <use> expansion
+
+type xmlNode struct {
+	isText   bool
+	text     string
+	name     xml.Name
+	attrs    []xml.Attr
+	children []*xmlNode
+}
+
+func parseXMLTree(src string) ([]*xmlNode, error) {
+	dec := xml.NewDecoder(strings.NewReader(src))
+	dec.Strict = false
+	dec.Entity = map[string]string{} // disable custom entity expansion
+
+	var roots []*xmlNode
+	var stack []*xmlNode
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			attrs := make([]xml.Attr, len(t.Attr))
+			copy(attrs, t.Attr)
+			node := &xmlNode{name: t.Name, attrs: attrs}
+			if len(stack) == 0 {
+				roots = append(roots, node)
+			} else {
+				p := stack[len(stack)-1]
+				p.children = append(p.children, node)
+			}
+			stack = append(stack, node)
+		case xml.EndElement:
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		case xml.CharData:
+			if len(stack) > 0 {
+				s := string(t)
+				if s != "" {
+					p := stack[len(stack)-1]
+					p.children = append(p.children, &xmlNode{isText: true, text: s})
+				}
+			}
+		}
+	}
+	return roots, nil
+}
+
+func nodeAttr(n *xmlNode, local string) string {
+	for _, a := range n.attrs {
+		if strings.EqualFold(a.Name.Local, local) {
+			return a.Value
+		}
+	}
+	return ""
+}
+
+func nodeHref(n *xmlNode) string {
+	for _, a := range n.attrs {
+		if strings.EqualFold(a.Name.Local, "href") &&
+			(a.Name.Space == "" || a.Name.Space == xlinkNS || strings.EqualFold(a.Name.Space, "xlink")) {
+			return strings.TrimSpace(a.Value)
+		}
+	}
+	return ""
+}
+
+func indexByID(nodes []*xmlNode, byID map[string]*xmlNode) {
+	for _, n := range nodes {
+		if n.isText {
+			continue
+		}
+		if id := strings.TrimSpace(nodeAttr(n, "id")); id != "" {
+			if _, exists := byID[id]; !exists {
+				byID[id] = n
+			}
+		}
+		indexByID(n.children, byID)
+	}
+}
+
+func parseViewBoxAttr(vb string) (vx, vy, vw, vh float64, ok bool) {
+	fields := strings.FieldsFunc(vb, func(r rune) bool {
+		return r == ' ' || r == ',' || r == '\t' || r == '\n' || r == '\r'
+	})
+	if len(fields) != 4 {
+		return 0, 0, 0, 0, false
+	}
+	var vals [4]float64
+	for i := 0; i < 4; i++ {
+		v, err := strconv.ParseFloat(fields[i], 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, 0, 0, 0, false
+		}
+		vals[i] = v
+	}
+	if vals[2] <= 0 || vals[3] <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	return vals[0], vals[1], vals[2], vals[3], true
+}
+
+func parseLength(s string) (float64, bool) {
+	s = strings.TrimSpace(s)
+	s = strings.TrimSuffix(s, "px")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+func cloneWithoutID(n *xmlNode) *xmlNode {
+	if n.isText {
+		return &xmlNode{isText: true, text: n.text}
+	}
+	attrs := make([]xml.Attr, 0, len(n.attrs))
+	for _, a := range n.attrs {
+		if strings.EqualFold(a.Name.Local, "id") {
+			continue
+		}
+		attrs = append(attrs, a)
+	}
+	return &xmlNode{name: n.name, attrs: attrs}
+}
+
+func expandNode(n *xmlNode, byID map[string]*xmlNode, depth int, inStack map[string]bool, count *int) (*xmlNode, error) {
+	if n.isText {
+		return &xmlNode{isText: true, text: n.text}, nil
+	}
+	if strings.EqualFold(n.name.Local, "use") {
+		href := nodeHref(n)
+		if !strings.HasPrefix(href, "#") || len(href) < 2 {
+			return nil, errors.New("svg: use element requires internal fragment href")
+		}
+		targetID := href[1:]
+		target, ok := byID[targetID]
+		if !ok {
+			return nil, fmt.Errorf("svg: unresolved <use> reference #%s", targetID)
+		}
+		if inStack[targetID] {
+			return nil, fmt.Errorf("svg: cyclic <use> reference #%s", targetID)
+		}
+		if depth >= maxUseDepth {
+			return nil, errors.New("svg: <use> nesting depth limit exceeded")
+		}
+		*count++
+		if *count > maxUseExpansions {
+			return nil, errors.New("svg: <use> expansion limit exceeded")
+		}
+
+		// Build <g> wrapper carrying <use> position/transform/presentation attrs.
+		g := &xmlNode{name: xml.Name{Local: "g"}}
+		var xVal, yVal float64
+		var useTransform string
+		for _, a := range n.attrs {
+			kl := strings.ToLower(a.Name.Local)
+			switch kl {
+			case "href", "id", "width", "height":
+				continue
+			case "x":
+				if v, ok := parseLength(a.Value); ok {
+					xVal = v
+				}
+			case "y":
+				if v, ok := parseLength(a.Value); ok {
+					yVal = v
+				}
+			case "transform":
+				useTransform = strings.TrimSpace(a.Value)
+			default:
+				g.attrs = append(g.attrs, a)
+			}
+		}
+		if xVal != 0 || yVal != 0 {
+			tr := fmt.Sprintf("translate(%g,%g)", xVal, yVal)
+			if useTransform != "" {
+				tr = tr + " " + useTransform
+			}
+			g.attrs = append(g.attrs, xml.Attr{Name: xml.Name{Local: "transform"}, Value: tr})
+		} else if useTransform != "" {
+			g.attrs = append(g.attrs, xml.Attr{Name: xml.Name{Local: "transform"}, Value: useTransform})
+		}
+
+		inStack[targetID] = true
+		defer delete(inStack, targetID)
+
+		if strings.EqualFold(target.name.Local, "symbol") {
+			inner := &xmlNode{name: xml.Name{Local: "g"}}
+			// Apply viewBox -> width/height scaling if both present.
+			if vx, vy, vw, vh, hasVB := parseViewBoxAttr(nodeAttr(target, "viewBox")); hasVB {
+				uw, hasW := parseLength(nodeAttr(n, "width"))
+				uh, hasH := parseLength(nodeAttr(n, "height"))
+				if hasW && hasH && uw > 0 && uh > 0 {
+					tx, ty, tw, th := computeAspectRect(uw, uh, vw, vh, nodeAttr(target, "preserveAspectRatio"))
+					sx := tw / vw
+					sy := th / vh
+					tr := fmt.Sprintf("translate(%g,%g) scale(%g,%g) translate(%g,%g)", tx, ty, sx, sy, -vx, -vy)
+					inner.attrs = append(inner.attrs, xml.Attr{Name: xml.Name{Local: "transform"}, Value: tr})
+				} else if vx != 0 || vy != 0 {
+					inner.attrs = append(inner.attrs, xml.Attr{
+						Name:  xml.Name{Local: "transform"},
+						Value: fmt.Sprintf("translate(%g,%g)", -vx, -vy),
+					})
+				}
+			}
+			for _, ch := range target.children {
+				ec, err := expandNode(ch, byID, depth+1, inStack, count)
+				if err != nil {
+					return nil, err
+				}
+				inner.children = append(inner.children, ec)
+			}
+			g.children = append(g.children, inner)
+		} else {
+			cloned := cloneWithoutID(target)
+			for _, ch := range target.children {
+				ec, err := expandNode(ch, byID, depth+1, inStack, count)
+				if err != nil {
+					return nil, err
+				}
+				cloned.children = append(cloned.children, ec)
+			}
+			g.children = append(g.children, cloned)
+		}
+		return g, nil
+	}
+
+	out := &xmlNode{name: n.name, attrs: n.attrs}
+	if len(n.children) > 0 {
+		out.children = make([]*xmlNode, 0, len(n.children))
+		for _, ch := range n.children {
+			ec, err := expandNode(ch, byID, depth, inStack, count)
+			if err != nil {
+				return nil, err
+			}
+			out.children = append(out.children, ec)
+		}
+	}
+	return out, nil
+}
+
+func writeEscaped(sb *strings.Builder, s string, attr bool) {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&':
+			sb.WriteString("&amp;")
+		case '<':
+			sb.WriteString("&lt;")
+		case '>':
+			sb.WriteString("&gt;")
+		case '"':
+			if attr {
+				sb.WriteString("&quot;")
+			} else {
+				sb.WriteByte('"')
+			}
+		default:
+			sb.WriteByte(s[i])
+		}
+	}
+}
+
+func serializeXMLNode(sb *strings.Builder, n *xmlNode, isRoot bool) error {
+	if sb.Len() > maxSVGBytes {
+		return errors.New("svg: expanded output too large")
+	}
+	if n.isText {
+		writeEscaped(sb, n.text, false)
+		return nil
+	}
+	sb.WriteByte('<')
+	sb.WriteString(n.name.Local)
+	hasXmlns := false
+	for _, a := range n.attrs {
+		if a.Name.Space == "" && a.Name.Local == "xmlns" {
+			hasXmlns = true
+		}
+		sb.WriteByte(' ')
+		switch a.Name.Space {
+		case "", svgNS:
+			sb.WriteString(a.Name.Local)
+		case "xmlns":
+			sb.WriteString("xmlns:")
+			sb.WriteString(a.Name.Local)
+		case xlinkNS:
+			sb.WriteString("xlink:")
+			sb.WriteString(a.Name.Local)
+		default:
+			sb.WriteString(a.Name.Local)
+		}
+		sb.WriteString(`="`)
+		writeEscaped(sb, a.Value, true)
+		sb.WriteByte('"')
+	}
+	if isRoot && !hasXmlns && strings.EqualFold(n.name.Local, "svg") {
+		sb.WriteString(` xmlns="http://www.w3.org/2000/svg"`)
+	}
+	if len(n.children) == 0 {
+		sb.WriteString("/>")
+		return nil
+	}
+	sb.WriteByte('>')
+	for _, ch := range n.children {
+		if err := serializeXMLNode(sb, ch, false); err != nil {
+			return err
+		}
+	}
+	sb.WriteString("</")
+	sb.WriteString(n.name.Local)
+	sb.WriteByte('>')
+	if sb.Len() > maxSVGBytes {
+		return errors.New("svg: expanded output too large")
+	}
+	return nil
+}
+
+func expandUses(src string) (string, error) {
+	if !reUseTag.MatchString(src) {
+		return src, nil
+	}
+	roots, err := parseXMLTree(src)
+	if err != nil {
+		return "", fmt.Errorf("svg: parse for use expansion: %w", err)
+	}
+	byID := make(map[string]*xmlNode)
+	indexByID(roots, byID)
+
+	count := 0
+	inStack := make(map[string]bool)
+	var sb strings.Builder
+	sb.Grow(len(src))
+	for _, r := range roots {
+		expanded, err := expandNode(r, byID, 0, inStack, &count)
+		if err != nil {
+			return "", err
+		}
+		if err := serializeXMLNode(&sb, expanded, true); err != nil {
+			return "", err
+		}
+	}
+	return sb.String(), nil
+}
+
+// ---------------------------------------------------------------- Aspect-ratio preservation
+
+// extractPreserveAspectRatio reads the root <svg>'s preserveAspectRatio attribute if present.
+func extractPreserveAspectRatio(src string) string {
+	loc := reSVGTag.FindStringIndex(src)
+	if loc == nil {
+		return ""
+	}
+	tag := src[loc[0]:loc[1]]
+	m := rePARAttr.FindStringSubmatch(tag)
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSpace(firstSubmatch(m))
+}
+
+// computeAspectRect computes the SVG target rect (tx, ty, tw, th) inside (w, h)
+// for a viewBox of size (iw, ih), honoring preserveAspectRatio (default: "xMidYMid meet").
+func computeAspectRect(w, h, iw, ih float64, par string) (tx, ty, tw, th float64) {
+	if w <= 0 || h <= 0 || iw <= 0 || ih <= 0 {
+		return 0, 0, w, h
+	}
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(par)))
+	// Skip optional "defer" keyword per SVG spec.
+	if len(fields) > 0 && fields[0] == "defer" {
+		fields = fields[1:]
+	}
+	align := "xmidymid"
+	meetOrSlice := "meet"
+	if len(fields) >= 1 && fields[0] != "" {
+		align = fields[0]
+	}
+	if len(fields) >= 2 && (fields[1] == "meet" || fields[1] == "slice") {
+		meetOrSlice = fields[1]
+	}
+	if align == "none" {
+		return 0, 0, w, h
+	}
+
+	sx := w / iw
+	sy := h / ih
+	scale := sx
+	if meetOrSlice == "slice" {
+		if sy > scale {
+			scale = sy
+		}
+	} else {
+		if sy < scale {
+			scale = sy
+		}
+	}
+	tw = iw * scale
+	th = ih * scale
+
+	switch {
+	case strings.HasPrefix(align, "xmin"):
+		tx = 0
+	case strings.HasPrefix(align, "xmax"):
+		tx = w - tw
+	default:
+		tx = (w - tw) / 2
+	}
+	switch {
+	case strings.HasSuffix(align, "ymin"):
+		ty = 0
+	case strings.HasSuffix(align, "ymax"):
+		ty = h - th
+	default:
+		ty = (h - th) / 2
+	}
+	return tx, ty, tw, th
 }
 
 func clamp(w, h int) (int, int) {
@@ -177,6 +673,12 @@ func RasterizeSVG(svgBytes []byte, width, height int, currentColor types.Color) 
 	if err := validate(src); err != nil {
 		return nil, 0, 0, err
 	}
+	src, err = expandUses(src)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+
+	par := extractPreserveAspectRatio(src)
 
 	icon, err := func() (ic *oksvg.SvgIcon, e error) {
 		defer func() {
@@ -213,6 +715,8 @@ func RasterizeSVG(svgBytes []byte, width, height int, currentColor types.Color) 
 	}
 	w, h = clamp(w, h)
 
+	tx, ty, tw, th := computeAspectRect(float64(w), float64(h), iw, ih, par)
+
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	err = func() (e error) {
 		defer func() {
@@ -220,7 +724,7 @@ func RasterizeSVG(svgBytes []byte, width, height int, currentColor types.Color) 
 				e = fmt.Errorf("svg: panic during draw: %v", r)
 			}
 		}()
-		icon.SetTarget(0, 0, float64(w), float64(h))
+		icon.SetTarget(tx, ty, tw, th)
 		scanner := rasterx.NewScannerGV(w, h, img, img.Bounds())
 		dasher := rasterx.NewDasher(w, h, scanner)
 		icon.Draw(dasher, 1.0)

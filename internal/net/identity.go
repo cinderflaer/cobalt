@@ -27,7 +27,7 @@ const (
 const (
 	acceptDocument   = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 	acceptStylesheet = "text/css,*/*;q=0.1"
-	acceptImage      = "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
+	acceptImage      = "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8"
 	acceptAny        = "*/*"
 )
 

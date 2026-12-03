@@ -824,3 +824,26 @@ func TestFetchErrors(t *testing.T) {
 		t.Error("timeout expected")
 	}
 }
+
+func TestImageAcceptExcludesAVIF(t *testing.T) {
+	id := config.Default().Firefox.ToIdentity()
+
+	imgReq, _ := http.NewRequest("GET", "https://cdn.example.com/photo.webp", nil)
+	ApplyFirefoxHeaders(imgReq, id, ResourceImage, imgReq.URL.String(), "https://search.brave.com/search?q=youtube")
+	imgAccept := imgReq.Header.Get("Accept")
+	if strings.Contains(strings.ToLower(imgAccept), "image/avif") {
+		t.Fatalf("image Accept must not advertise undecodable image/avif: %q", imgAccept)
+	}
+	for _, want := range []string{"image/webp", "image/png", "image/jpeg", "image/gif", "image/svg+xml"} {
+		if !strings.Contains(imgAccept, want) {
+			t.Errorf("image Accept %q missing %q", imgAccept, want)
+		}
+	}
+
+	// Document navigation Accept must still match Firefox 133 strictly.
+	docReq, _ := http.NewRequest("GET", "https://search.brave.com/search?q=youtube", nil)
+	ApplyFirefoxHeaders(docReq, id, ResourceDocument, docReq.URL.String(), "")
+	if got := docReq.Header.Get("Accept"); got != acceptDocument {
+		t.Fatalf("document Accept = %q, want %q", got, acceptDocument)
+	}
+}
