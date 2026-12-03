@@ -109,10 +109,10 @@ func TestFrameMountsCoreModulesAndBuiltins(t *testing.T) {
 	}
 
 	ytNative, ok := byID["youtube-native"]
-	if !ok || !ytNative.Enabled || f.ModManager.IsCore("youtube-native") {
-		t.Fatalf("expected toggleable enabled youtube-native mod, got %+v", ytNative)
+	if !ok || ytNative.Enabled || f.ModManager.IsCore("youtube-native") {
+		t.Fatalf("expected toggleable default-off youtube-native mod, got %+v", ytNative)
 	}
-	if err := f.ModManager.SetEnabled("youtube-native", false); err != nil {
+	if err := f.ModManager.SetEnabled("youtube-native", true); err != nil {
 		t.Fatalf("expected youtube-native to be toggleable: %v", err)
 	}
 }

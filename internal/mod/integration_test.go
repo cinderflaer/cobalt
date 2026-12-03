@@ -72,7 +72,7 @@ func TestBuiltinInventory(t *testing.T) {
 		t.Errorf("cl %+v", cl)
 	}
 	yt := itInfo(t, m, "youtube-native")
-	if !yt.Enabled || m.IsCore("youtube-native") || !yt.HasJS {
+	if yt.Enabled || m.IsCore("youtube-native") || !yt.HasJS {
 		t.Errorf("yt %+v", yt)
 	}
 	dp := itInfo(t, m, "data-poisoning")
@@ -612,6 +612,9 @@ func TestCleanLinksLargeDOMAndMalformedInput(t *testing.T) {
 
 func TestYouTubeNativeRenderer(t *testing.T) {
 	m := itMgr(t)
+	if err := m.SetEnabled("youtube-native", true); err != nil {
+		t.Fatalf("enabling youtube-native failed: %v", err)
+	}
 
 	t.Run("search results and XSS escaping", func(t *testing.T) {
 		html := `<!doctype html><html><head><title>YouTube</title></head><body><ytd-app></ytd-app><script>var ytInitialData = {

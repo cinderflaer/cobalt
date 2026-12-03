@@ -19,6 +19,9 @@ const (
 	DefaultFirefoxTLSProfile     = "Firefox_133"
 	DefaultHomeURL               = "cobalt://home"
 	DefaultSearchURL             = "https://search.brave.com/search?q=%s"
+	DefaultEngine                = "webkit"
+	EngineWebKit                 = "webkit"
+	EngineCobalt                 = "cobalt"
 )
 
 // Config is the root configuration for Cobalt.
@@ -97,8 +100,9 @@ type ModsConfig struct {
 	ScriptTimeout time.Duration `json:"script_timeout"`
 }
 
-// UIConfig controls Cobalt's native Gio UI appearance and defaults.
+// UIConfig controls Cobalt's native UI appearance, browser engine selection, and defaults.
 type UIConfig struct {
+	Engine        string `json:"engine"`
 	Theme         string `json:"theme"`
 	HomeURL       string `json:"home_url"`
 	SearchURL     string `json:"search_url"`
@@ -201,6 +205,7 @@ func Default() *Config {
 			ScriptTimeout: 500 * time.Millisecond,
 		},
 		UI: UIConfig{
+			Engine:        DefaultEngine,
 			Theme:         "dark",
 			HomeURL:       DefaultHomeURL,
 			SearchURL:     DefaultSearchURL,

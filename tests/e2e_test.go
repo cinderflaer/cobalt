@@ -158,28 +158,28 @@ func TestE2EMicrokernelCoreModulesAndBuiltins(t *testing.T) {
 		t.Fatalf("expected 9 mounted mods (4 native core + 5 built-ins), got %d: %+v", len(byID), byID)
 	}
 
-	// youtube-native: default ON & toggleable.
+	// youtube-native: default OFF & toggleable.
 	ytNative, ok := byID["youtube-native"]
 	if !ok {
 		t.Fatalf("built-in mod %q not registered", "youtube-native")
 	}
-	if !ytNative.Enabled {
-		t.Fatalf("youtube-native expected Enabled == true by default")
+	if ytNative.Enabled {
+		t.Fatalf("youtube-native expected Enabled == false by default")
 	}
 	if f.ModManager.IsCore("youtube-native") {
 		t.Fatalf("youtube-native must not be locked as a core module")
+	}
+	if err := f.ModManager.SetEnabled("youtube-native", true); err != nil {
+		t.Fatalf("enabling youtube-native failed: %v", err)
+	}
+	if !listByID()["youtube-native"].Enabled {
+		t.Fatalf("youtube-native still disabled after SetEnabled(true)")
 	}
 	if err := f.ModManager.SetEnabled("youtube-native", false); err != nil {
 		t.Fatalf("disabling youtube-native failed: %v", err)
 	}
 	if listByID()["youtube-native"].Enabled {
 		t.Fatalf("youtube-native still enabled after SetEnabled(false)")
-	}
-	if err := f.ModManager.SetEnabled("youtube-native", true); err != nil {
-		t.Fatalf("re-enabling youtube-native failed: %v", err)
-	}
-	if !listByID()["youtube-native"].Enabled {
-		t.Fatalf("youtube-native still disabled after SetEnabled(true)")
 	}
 
 	// clean-links: default ON & toggleable.
@@ -626,6 +626,9 @@ func TestE2ECleanLinksAntiRelayAndDOMRewrite(t *testing.T) {
 
 func TestE2EYouTubeNativeRendersDisplayList(t *testing.T) {
 	f := newE2EFrame(t, nil)
+	if err := f.ModManager.SetEnabled("youtube-native", true); err != nil {
+		t.Fatalf("enabling youtube-native failed: %v", err)
+	}
 	ytURL := "https://www.youtube.com/results?search_query=cobalt"
 	ytHTML := `<!doctype html><html><head><title>YouTube</title></head><body><ytd-app></ytd-app><script>var ytInitialData = {
 		"contents": {"twoColumnSearchResultsRenderer": {"primaryContents": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": [

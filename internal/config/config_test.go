@@ -44,6 +44,12 @@ func TestDefaultConfig(t *testing.T) {
 		t.Fatalf("expected user config mod dir + ./mods, got %v", cfg.Mods.Dirs)
 	}
 
+	if cfg.UI.Engine != DefaultEngine {
+		t.Fatalf("expected Engine %q, got %q", DefaultEngine, cfg.UI.Engine)
+	}
+	if cfg.UI.Engine != "webkit" {
+		t.Fatalf("expected default Engine to be %q, got %q", "webkit", cfg.UI.Engine)
+	}
 	if cfg.UI.HomeURL != DefaultHomeURL {
 		t.Fatalf("expected HomeURL %q, got %q", DefaultHomeURL, cfg.UI.HomeURL)
 	}
@@ -76,6 +82,7 @@ func TestSaveAndLoadConfig(t *testing.T) {
 	}
 
 	// Mutate, save, and reload.
+	loaded.UI.Engine = EngineCobalt
 	loaded.UI.Theme = "light"
 	loaded.Poisoning.MaxDecoyConcurrency = 4
 	loaded.JS.PageBudgetMs = 250
@@ -87,6 +94,9 @@ func TestSaveAndLoadConfig(t *testing.T) {
 	reloaded, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load after Save failed: %v", err)
+	}
+	if reloaded.UI.Engine != EngineCobalt {
+		t.Fatalf("expected reloaded engine %q, got %q", EngineCobalt, reloaded.UI.Engine)
 	}
 	if reloaded.UI.Theme != "light" {
 		t.Fatalf("expected reloaded theme 'light', got %q", reloaded.UI.Theme)
