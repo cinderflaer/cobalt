@@ -29,7 +29,6 @@ window.cobalt-window.background {
   margin: 8px 8px 8px 0;
   border-radius: 10px;
   border: 1px solid rgba(120, 148, 180, 0.22);
-  overflow: hidden;
   background-color: transparent;
 }
 
